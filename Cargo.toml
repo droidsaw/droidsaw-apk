@@ -1,0 +1,31 @@
+[package]
+name = "droidsaw-apk"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "DROIDSAW Android APK static analysis library. Parses containers, AndroidManifest, signing blocks (v1–v4), ELF native libs, DEX headers. 34 security findings."
+repository = "https://github.com/droidsaw/droidsaw-apk"
+homepage = "https://droidsaw.com"
+keywords = ["android", "apk", "reverse-engineering", "security", "signing"]
+categories = ["development-tools", "parser-implementations"]
+
+[lib]
+name = "droidsaw_apk"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+der = "0.7"
+droidsaw-common = "0.1.0"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+rsa = "0.9"
+sha2 = { version = "0.10", features = ["oid"] }
+x509-cert = "0.2"
+yara-x = "1"
+zip = "2"
+
+[workspace]
