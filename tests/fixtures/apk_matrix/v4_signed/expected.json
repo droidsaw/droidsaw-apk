@@ -1,0 +1,21 @@
+{
+  "entry_count": 1,
+  "split_count": 1,
+  "dex_count": 0,
+  "arsc_count": 1,
+  "native_lib_count": 0,
+  "resource_parse_errors": 0,
+  "zip_anomaly_count": 0,
+  "debuggable": false,
+  "exported_component_count": 0,
+  "permission_count": 0,
+  "manifest_present": false,
+  "nsc_present": false,
+  "v1_present": false,
+  "v2_present": false,
+  "v3_present": false,
+  "v4_present": true,
+  "source_stamp_present": false,
+  "signing_validity": "no_signers",
+  "v1_pkcs7_validity": "absent"
+}

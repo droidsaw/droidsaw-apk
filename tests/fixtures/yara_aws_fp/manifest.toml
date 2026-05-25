@@ -1,0 +1,28 @@
+version = 1
+
+# Fixture set for `aws_secret_access_key` YARA false-positive calibrations.
+# Detector: `top-yara-aws-secret-key-fp`.
+#
+# These fixtures pin the three FP shapes from the 27-hit batch (Alexa/AtoZ/Flex/Chipotle)
+# and the suppressor predicates that eliminate them. Inputs are synthesized inline in
+# `tests/yara_aws_fp.rs` (not committed as opaque binary blobs).
+#
+# Ratchet: 0 `aws_secret_access_key` Critical findings on all FP shapes.
+
+[[fixture]]
+name = "sdk_namespace_class_with_paired_akia_secret"
+source = "synthetic-inline"
+status = "compile_pass"
+notes = "DEX-like buffer containing Lcom/amazonaws/ namespace marker + AKIA+secret pair. S3 verifier (Predicate C) detects AwsSdkJavaV1 namespace → Downgrade to Low. Test: aws_sdk_namespace_class_with_paired_akia_secret_should_be_suppressed."
+
+[[fixture]]
+name = "sqlite_asset_db_collision_bytes"
+source = "synthetic-inline"
+status = "compile_pass"
+notes = "Minimal APK with assets/data.db bearing SQLite format 3 magic + AKIA+secret collision bytes. S4 pre-scan gate skips asset before YARA runs → zero aws_secret_access_key matches. Test: sqlite_asset_db_with_collision_bytes_should_be_suppressed."
+
+[[fixture]]
+name = "presigned_s3_url_in_dex"
+source = "synthetic-inline"
+status = "compile_pass"
+notes = "DEX buffer containing X-Amz-Credential=AKIA... pre-signed URL parameter. S2 verifier (Predicate B) detects X-Amz-Credential= → Downgrade to Low. Test: covered by existing yara_verify.rs unit test aws_secret_access_key_presigned_url_downgrades."

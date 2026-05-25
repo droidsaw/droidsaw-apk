@@ -1,0 +1,90 @@
+# arsc.dict — libFuzzer dictionary for the ARSC resource table.
+#
+# Used by: fuzz_arsc.
+#
+# Token provenance: chunk-type constants from droidsaw-apk/src/resources.rs;
+# type/key names from AOSP frameworks/base/core/res/res/values/public.xml.
+#
+# Format reference: AOSP frameworks/base/libs/androidfw/include/androidfw/ResourceTypes.h
+
+# === Chunk-type constants (u16 LE) ===
+# Source: droidsaw-apk/src/resources.rs:28-32
+res_string_pool_type="\x01\x00"
+res_table_type="\x02\x00"
+res_table_package_type="\x00\x02"
+res_table_type_type="\x01\x02"
+res_table_type_spec_type="\x02\x02"
+# Source: ResourceTypes.h ResChunk_header.type
+res_table_library_type="\x03\x02"
+res_table_overlayable_type="\x04\x02"
+res_table_overlayable_policy_type="\x05\x02"
+res_table_staged_alias_type="\x06\x02"
+
+# === Package ID values ===
+# Source: AOSP public.xml + production parser dispatch.
+# 0x01 = framework; 0x7F = app; 0x02..0x7E = shared lib / overlay.
+pkg_id_framework="\x01"
+pkg_id_app="\x7f"
+
+# === Entry flag bits ===
+# Source: droidsaw-apk/src/resources.rs:1105 — `entry_flags & 0x0001`.
+# 0x0001 FLAG_COMPLEX (bag entry); 0x0002 FLAG_PUBLIC; 0x0004 FLAG_WEAK;
+# 0x0010 FLAG_COMPACT.
+entry_flag_complex="\x01\x00"
+entry_flag_public="\x02\x00"
+entry_flag_weak="\x04\x00"
+entry_flag_compact="\x10\x00"
+
+# === Type spec flag bits ===
+# Source: ResourceTypes.h ResTable_typeSpec — config-dependence bitmap.
+spec_public="\x00\x00\x00\x40"
+
+# === Resource value types (Res_value.dataType, u8) ===
+# Same shape as apk_xml.dict's enumeration; kept here for ARSC-only
+# fuzzing in isolation from AXML.
+arsc_type_null="\x00"
+arsc_type_reference="\x01"
+arsc_type_string="\x03"
+arsc_type_int_dec="\x10"
+arsc_type_int_bool="\x12"
+
+# === Common resource type names (referenced in type pool strings) ===
+"attr"
+"id"
+"string"
+"drawable"
+"color"
+"dimen"
+"style"
+"styleable"
+"layout"
+"mipmap"
+"xml"
+"raw"
+"anim"
+"animator"
+"interpolator"
+"menu"
+"plurals"
+"array"
+"integer"
+"bool"
+"fraction"
+"font"
+"transition"
+
+# === Common entry key names (drawn from the AOSP public.xml sample) ===
+"text"
+"hint"
+"contentDescription"
+"src"
+"background"
+"layout_width"
+"layout_height"
+"padding"
+"margin"
+"orientation"
+"gravity"
+"visibility"
+"clickable"
+"focusable"

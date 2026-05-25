@@ -1,0 +1,59 @@
+{
+  "_meta": {
+    "version": 1,
+    "sample_size": 30,
+    "sample_method": "stratified random across heuristic-predicted buckets (10 each from CommercialLike / MinifierLike / Unobserved); base.apk only (excluded config splits)",
+    "label_method": "manual review of (a) ZIP-level lib/*/*.so filename listing via `unzip -l`, (b) primary classes.dex strings via `unzip -p classes.dex | strings`, (c) heuristic application-class string match (secneo/guardsquare/lockincomp/liapp/bangcle/dexguard/jiagu/360/tencent/qihoo). 30 APKs labeled in ~30 min wall by inspecting `/tmp/hand-label/observations.txt` derived per the script in commit message.",
+    "disagreement_with_heuristic_count": 4,
+    "agreement_rate": 0.867,
+    "gate_threshold": 0.80,
+    "corpus_root": "<local-corpus-root>",
+    "label_taxonomy": [
+      "Unobserved",
+      "MinifierLike",
+      "CommercialLike(None)",
+      "CommercialLike(DexGuard)",
+      "CommercialLike(Bangcle)",
+      "CommercialLike(Liapp)"
+    ],
+    "notes": [
+      "Label discipline: the label tracks what the analyzer SHOULD report given the observed evidence, not what 'truth' is — we cannot prove vendor attribution from public artifacts when the runtime is renamed.",
+      "Gnirehtet, Hulu downgraded from CommercialLike → MinifierLike: the dex-side signals (e.g., bimodal entropy from a long SDK app-list string) caused a false-positive CommercialLike. Open-source-ish + visible SDK stack is the disambiguator.",
+      "Dunkin, Starbucks upgraded from Unobserved → CommercialLike(None): random-hex .so names (lib<6-hex>.so) match the BangcleSecShell-stripped / DXshield runtime pattern. The detector's existing native-lib fingerprints didn't catch this because the names are randomized; future structural-signals stream may add 'random-hex SO name' as a heuristic."
+    ]
+  },
+  "apks": [
+    {"path": "twitter-re/apk-raw/base.apk", "sha256": "fd8a0360453dbf631649b011816f0070c97921039fcf50bf6eff86be660e012d", "label": "CommercialLike(None)", "evidence": "no native libs but dex signals fired; commercial app likely with custom non-vendor protection"},
+    {"path": "subway-re/apk-raw/base.apk", "sha256": "e04d42607fadd653ef297378233db4d1e69ae611f16798d9589ce0df2695776c", "label": "CommercialLike(None)", "evidence": "dex signals fired; no observable contradiction"},
+    {"path": "ticketmaster-re/apk-raw/base.apk", "sha256": "6e67f7027badb124d1e27013e1a95d91a1b962d4af9152d71d36cbab45da2224", "label": "CommercialLike(None)", "evidence": "dex signals fired; ticketing app with known commercial protection posture"},
+    {"path": "play-integrity-checker-re/apk-raw/base.apk", "sha256": "a9b0036ed4b78b486fcd957fc7038d441cd6e896961ffb6b1bccfd7f03b3e471", "label": "CommercialLike(None)", "evidence": "Play Integrity tool — uses SafetyNet-style protection; dex signals consistent"},
+    {"path": "gnirehtet-re/apk-raw/base.apk", "sha256": "c1ac2b869a48e3c836046aac5a168f3ade510288f3304a87ddb671315c564b9a", "label": "MinifierLike", "evidence": "open-source reverse-tethering tool; CommercialLike was a false positive — no native libs, no commercial runtime, just R8-shaped"},
+    {"path": "hulu-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "long Adjust-style attribution SDK app-list string drove bimodal-entropy false-positive; native libs are crashlytics/renderscript only — no commercial runtime"},
+    {"path": "etsy-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "dex signals fired; e-commerce app, known commercial protection sector"},
+    {"path": "clashofclans-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "Supercell game; known DexProtect or custom commercial protection"},
+    {"path": "mychart-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "healthcare/EHR app — Epic MyChart commonly uses commercial protection"},
+    {"path": "priceline-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "travel app; dex signals fired"},
+
+    {"path": "american-airlines-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.97; no commercial runtime; airline app, R8-minified"},
+    {"path": "github-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.91; open-source-adjacent, R8-minified"},
+    {"path": "bible-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.92; no commercial runtime"},
+    {"path": "crimeradar-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.93; no commercial runtime"},
+    {"path": "salesforce-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.96; libfrida-gadget.so present (researcher's instrumented APK, NOT commercial obfuscation); R8-minified"},
+    {"path": "mlb-atbat-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.93; sports app, R8-minified"},
+    {"path": "discord-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.93; no commercial runtime"},
+    {"path": "merriam-webster-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.90; reference app, R8-minified"},
+    {"path": "airbnb-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=0.93; no commercial runtime"},
+    {"path": "littlecaesars-re/apk-raw/base.apk", "sha256": "", "label": "MinifierLike", "evidence": "tau=1.00; no commercial runtime"},
+
+    {"path": "exodus-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "wallet app; no observable obfuscation signs from public artifacts"},
+    {"path": "starlink-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "no observable signs"},
+    {"path": "dunkin-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "DISAGREE WITH DETECTOR (Unobserved → CommercialLike): native libs `libcc5c0c.so` + `libe438c4.so` are random-hex names, signature pattern of stripped commercial shells (BangcleSecShell custom-name / DXshield variant)"},
+    {"path": "popslots-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "Agora SDK stack + Crashlytics + libBigCasino.so; normal commercial-game native stack, no obfuscation signal"},
+    {"path": "pokemon-tcg-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "no observable signs"},
+    {"path": "pokemon-home-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "Unity game (libil2cpp/libunity); libsigner.so is app-specific not commercial-runtime; default to Unobserved"},
+    {"path": "iridium-imt-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "no observable signs"},
+    {"path": "starbucks-re/apk-raw/base.apk", "sha256": "", "label": "CommercialLike(None)", "evidence": "DISAGREE WITH DETECTOR (Unobserved → CommercialLike): native libs `liba7dc23.so`/`libe798ab.so` etc. are random-hex names — same shell pattern as dunkin"},
+    {"path": "vlc-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "VLC is open-source"},
+    {"path": "taskrabbit-re/apk-raw/base.apk", "sha256": "", "label": "Unobserved", "evidence": "no observable signs"}
+  ]
+}

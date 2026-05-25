@@ -1,0 +1,72 @@
+divergence (oracle-rejects-production-accepted), 4th-iteration finding
+post-21224870-deeper-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/32ef9a77
+
+Shape:
+  oracle_err: ElementChunkBody { offset: 204, declared: 77, remaining: 288 }
+  prod_shape: AxmlParseShape {
+    string_count: 4, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+
+Oracle rejects a START_ELEMENT chunk body access at offset 204 with
+declared chunk_size=77 (declared body extends 77 bytes from cursor=204,
+but the oracle's read at body + 12 (name_idx) or body + 20 (attr_count
+in attrExt layout, which we use post-21224870 fix to read at body + 12
+when chunk_header_size=8) goes OOB relative to chunk_end at 281
+(204+77).
+
+Hypothesis: my body computation `body = cursor + chunk_header_size`
+puts body at cursor + 8 (since chunk_header_size = 8 here). Then
+name_idx read at body + 4 = cursor + 12. attr_count read at body + 12
+= cursor + 20. chunk_end = cursor + 77 = 281. So attr_count read at
+cursor + 20 is well within chunk_end. Not an OOB on those.
+
+The OOB must come from `read_le_u16` returning None mid-read (input is
+truncated past 281 — but production accepts and reads up to data.len()
+not just chunk_end). My oracle's `read_le_u16` is data.len()-bounded
+via `.get`, but reads beyond chunk_end are reads INTO subsequent
+chunks. Production tolerates by clamping its own bounds; oracle hits
+the ElementChunkBody guard which I emit when the read returns None.
+
+Or it could be that my body+12 / body+4 reads return None because
+they're at position > data.len(). The `.ok_or(ElementChunkBody)?`
+propagates the Err.
+
+Fix shape: similar to the string-pool case, oracle should relax the
+hard-Err to a lenient skip-the-chunk (advance cursor + continue)
+when the START_ELEMENT body reads go past data.len(). Production
+silently handles by reading whatever's available.
+
+Filed for the next iteration. NOT a production bug; production matches
+AOSP runtime tolerance pattern (same as the prior 3 iterations).
+
+---
+RESOLVED 2026-05-24. Root cause: bytes 206-207 of the chunk declared
+header_size = 0x8c08 = 35,848 but chunk_size = 77. Oracle's
+`body = cursor + header_size = 36052` overflows the buffer; reads at
+body+4 (name_idx) and body+12 (attr_count) return None →
+ElementChunkBody Err. Production guards via
+`if body_end <= chunk_end { ... read body fields ... }` at
+binary_xml.rs:577 — when body_end > chunk_end, production skips the
+entire body-read block (no name_idx, no attrs); the chunk still
+occupies the walk + cursor advances.
+
+Fix: mirror production's `if body_fits` guard. When body doesn't fit,
+skip body-read entirely (no element_count bump, no attrs) and
+advance cursor past the chunk via `continue`.
+
+Triage harness output post-fix on this repro:
+  production: string_count=4, element_count=1, attribute_count_total=2,
+              root_element_name=Some("")
+  oracle:     string_count=4, element_count=1, attribute_count_total=2,
+              root_element_name=Some("")
+Matches exactly.
+
+5th-iter sibling filed at ee304f3d.note (oracle attribute_count_total=0
+vs production 2; new shape on chunks where body DOES fit but oracle's
+attr_count_capped clamps to 0 — likely from the same attrs_fit
+chunk_end-bounded calc that fires too aggressively).

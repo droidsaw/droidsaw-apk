@@ -1,0 +1,39 @@
+divergence (Ok, Err) — production-accepted, oracle-rejected,
+9th-iteration finding post-5c2d1fb6-fix + chunk_end-bound revision.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/76d113bc
+
+Shape (pre-fix):
+  prod_shape: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle_err: StringPoolMalformed { detail: "string_pool chunk_size < 28" }
+
+Root cause (oracle-side): oracle hard-rejected string-pool chunks
+whose declared chunk_size < 28 (the ResStringPool_header struct
+minimum). Production at binary_xml.rs:1005-1007 returns
+`Ok((Vec::new(), false))` on the same condition — gracefully
+treats undersized pools as "no strings" rather than failing.
+
+Fix: mirror production. When chunk_size < 28, leave
+strings_decoded empty + advance cursor past the chunk.
+
+Post-fix (verified): oracle string_count=0, element_count=1,
+attribute_count_total=2, root_element_name=Some("") — matches
+production.
+
+Convergence-loop pattern continues: each iteration surfaces a
+distinct production semantic the oracle didn't mirror. 9th-iter
+addressed; subsequent 60s smoke surfaced 97aa5e22 — verified as
+a duplicate of the f9fe479b multi-roots class (note at
+97aa5e22.note). Convergence is flat-modulo-multi-roots; the next
+true 10th-iter divergence is gated on the
+apk-axml-multiple-roots-silent-overwrite mailbox landing.
+
+Note: this finding was surfaced by the panel-review revision
+(chunk_end-bound fix on decode_utf8/16_chunk). Tightening the
+chunk_end bound made it possible to fuzz past the bytes-from-next-
+chunk false-convergence cases that previously masked this class.

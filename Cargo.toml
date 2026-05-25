@@ -1,9 +1,10 @@
 [package]
 name = "droidsaw-apk"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version.workspace = true
 license = "BSD-3-Clause"
-description = "DROIDSAW Android APK static analysis library. Parses containers, AndroidManifest, signing blocks (v1–v4), ELF native libs, DEX headers. 34 security findings."
+description = "DROIDSAW Android APK static analysis library. Parses containers, AndroidManifest, signing blocks (v1–v4), ELF native libs, and DEX headers."
 repository = "https://github.com/droidsaw/droidsaw-apk"
 homepage = "https://droidsaw.com"
 keywords = ["android", "apk", "reverse-engineering", "security", "signing"]
@@ -13,19 +14,57 @@ categories = ["development-tools", "parser-implementations"]
 name = "droidsaw_apk"
 path = "src/lib.rs"
 
-[dependencies]
-anyhow = "1"
-der = "0.7"
-droidsaw-common = "0.1.0"
-num-bigint = "0.4"
-num-integer = "0.1"
-num-traits = "0.2"
-p256 = { version = "0.13", features = ["ecdsa"] }
-p384 = { version = "0.13", features = ["ecdsa"] }
-rsa = "0.9"
-sha2 = { version = "0.10", features = ["oid"] }
-x509-cert = "0.2"
-yara-x = "1"
-zip = "2"
+[features]
+# Test-only constructor for `Verified<T>`. Bench / fixture-harness consumers
+# that need to synthesize verified values without driving the real crypto
+# path enable this. Off by default so production callers can't bypass the
+# `pub(crate) fn new` gate on `Verified<T>` by toggling a feature.
+test-construct-verified = []
+# Expose `Apk::empty_for_testing()` to integration tests in sibling
+# crates (droidsaw top binary). The constructor zero-initializes every
+# field for fixture-style tests — it does NOT cross the parser, so
+# enabling this feature in production code cannot bypass parser
+# discipline. Off by default; gated behind a feature so production
+# callers never reach for a zero-init Apk.
+test-support = []
 
-[workspace]
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(fuzzing)'] }
+
+[dependencies]
+# Multi-pattern matcher for `detect_library_namespaces`. Replaces a
+# K-pass `data.windows(marker.len()).any(...)` scan with a single
+# Aho-Corasick pass over the APK buffer. Already a transitive dep via
+# yara-x / regex; promoting to direct keeps the version pinned.
+aho-corasick = "1.1"
+anyhow = { workspace = true }
+der = { version = "0.8.0", features = ["oid"] }
+droidsaw-common = { workspace = true }
+droidsaw-dex = { version = "1", path = "../droidsaw-dex" }
+# DSA verifier (algo_id=0x0301 DSA-SHA2-256). RustCrypto crate, FIPS 186-4
+# semantics, already transitively in the workspace Cargo.lock via the
+# RustCrypto dep tree. We use only the verifier path (TryFrom<SPKI ref> +
+# PrehashVerifier) — keygen / signing are not exercised.
+dsa = "0.6.3"
+num-bigint = "0.4.6"
+num-integer = "0.1.46"
+num-traits = "0.2.19"
+p256 = { version = "0.14.0-rc.9", features = ["ecdsa"] }
+p384 = { version = "0.14.0-rc.9", features = ["ecdsa"] }
+rsa = { version = "0.10.0-rc.17", features = ["sha2"] }
+serde = { workspace = true }
+sha2 = { version = "0.11.0", features = ["oid"] }
+thiserror = { workspace = true }
+x509-cert = { version = "0.3.0-rc.4", features = ["builder"] }
+yara-x = "1.15.0"
+zip = { workspace = true }
+flate2 = "1.1.9"
+sha1 = { workspace = true }
+base64 = "0.22.1"
+serde_json = { workspace = true }
+
+[dev-dependencies]
+droidsaw-fixture-harness = { workspace = true }
+rand = "0.10.1"
+tempfile = { workspace = true }
+proptest = "1"

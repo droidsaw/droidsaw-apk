@@ -1,0 +1,31 @@
+divergence (both-Ok, shape-diverged), 5th-iteration finding post-32ef9a77-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/ee304f3d
+
+Shape:
+  production: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle:     AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 0,
+    root_element_name: Some("")
+  }
+
+Production sees 2 attrs; oracle sees 0. Same element_count (both
+counted the root) + same root_element_name (empty per OOB
+mirror-of-unwrap_or_default).
+
+Candidate cause: my new body_fits gate (32ef9a77 fix) skips the
+START_ELEMENT body when body_end > chunk_end. If the production
+chunk had a canonical body that DOES fit but my attr_count_capped
+clamp = min(attr_count, attrs_fit) zeros out because attrs_fit is
+computed from body_end at the WRONG offset OR the chunk_size
+makes attrs_fit = 0 even though production reads 2 attrs from the
+declared count without that bound.
+
+Surfaced 60s after the 32ef9a77 fix landed. Each iteration unlocks
+the next; oracle-convergence is iterative. Filed for the next
+round.

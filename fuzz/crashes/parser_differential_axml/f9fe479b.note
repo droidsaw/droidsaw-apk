@@ -1,0 +1,54 @@
+divergence (root-overwrite semantic mismatch), 8th-iteration finding
+post-5c2d1fb6-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/f9fe479b
+
+Shape:
+  prod_shape: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 0,
+    root_element_name: Some("")
+  }
+  oracle_shape: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+
+Repro layout: 2 sequential top-level START_ELEMENT/END_ELEMENT pairs.
+  - chunk 1: START header_size=8, ~2 attrs declared
+  - chunk 2: END header_size=8
+  - chunk 3: START header_size=10, 0 attrs
+  - chunk 4: END header_size=8
+
+Root cause (production-side, not oracle-side): binary_xml.rs:787-792
+when END pops the stack with no parent, production assigns `root =
+Some(element)` UNCONDITIONALLY. The second top-level START/END pair
+silently overwrites the root set by the first pair. Production's
+final `root` is the second element (with 0 attrs); the first
+element's attrs are processed (findings emitted) but the XmlElement
+is silently dropped.
+
+The oracle counts attrs from BOTH top-level elements
+(attribute_count_total = 2 + 0 = 2). Production's to_shape() only
+walks the surviving root, so it sees 0 attrs.
+
+Classification: NOT an oracle bug. Production silently overwrites
+the root on multiple top-level START/END pairs — malformed AXML
+(spec requires exactly one root document element) but production
+accepts and drops earlier siblings without surfacing a finding.
+
+This is a candidate hardening finding for production:
+  (a) Emit AXML_MULTIPLE_ROOTS finding when 2+ top-level START/END
+      pairs are observed.
+  (b) OR reject in strict mode and preserve first-wins semantics in
+      lenient mode (vs current silent last-wins).
+
+Convergence-loop discipline (per the existing iteration pattern):
+this iteration class is NOT mirror-in-oracle territory; it's a
+production semantic question. Filing the finding + opening a
+production-side hardening mailbox is the right move, not adding a
+"mirror production's silent root overwrite" knob to the oracle.
+
+Filed for follow-up. Oracle stays correct as-written; production
+behavior needs a hardening decision.

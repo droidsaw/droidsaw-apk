@@ -1,0 +1,85 @@
+# apk_zip.dict — libFuzzer dictionary for the APK / AAB / XAPK / ZIP container.
+#
+# Used by: fuzz_apk_parse, fuzz_xapk_parse, fuzz_apk_dex_extractor, scan_tail.
+#
+# Token provenance: ZIP magic constants per PKWARE APPNOTE.TXT 4.3.7;
+# embedded-binary magics from droidsaw-apk/src/apk/mod.rs:76-78;
+# AOSP-canonical APK entry names from
+# AOSP frameworks/base/core/java/android/content/pm/PackageParser.java.
+#
+# Format reference: https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
+
+# === ZIP signatures (u32 LE — PKWARE APPNOTE.TXT §4.3.6/7) ===
+zip_local_file_hdr="PK\x03\x04"
+zip_central_dir_hdr="PK\x01\x02"
+zip_eocd="PK\x05\x06"
+zip_zip64_eocd="PK\x06\x06"
+zip_zip64_eocd_locator="PK\x06\x07"
+zip_data_descriptor="PK\x07\x08"
+zip_archive_extra_data="PK\x06\x08"
+zip_digital_sig="PK\x05\x05"
+
+# === Embedded-binary magics inside ZIP entries ===
+# Source: droidsaw-apk/src/apk/mod.rs:76-78
+hermes_magic="\xc6\x1f\xbc\x03"
+dex_magic="dex\x0a"
+
+# === AOSP-canonical APK entry names ===
+"AndroidManifest.xml"
+"resources.arsc"
+"classes.dex"
+"classes2.dex"
+"classes3.dex"
+"classes4.dex"
+"classes5.dex"
+"META-INF/MANIFEST.MF"
+"META-INF/CERT.SF"
+"META-INF/CERT.RSA"
+"META-INF/CERT.DSA"
+"META-INF/CERT.EC"
+"META-INF/BNDLTOOL.SF"
+"META-INF/BNDLTOOL.RSA"
+"META-INF/services/"
+"META-INF/proguard/"
+"assets/"
+"assets/index.android.bundle"
+"lib/arm64-v8a/"
+"lib/armeabi-v7a/"
+"lib/x86_64/"
+"lib/x86/"
+"res/"
+"res/drawable/"
+"res/layout/"
+"res/values/"
+"res/xml/"
+
+# === AAB-canonical entries (Android App Bundle) ===
+"BundleConfig.pb"
+"base/manifest/AndroidManifest.xml"
+"base/dex/classes.dex"
+"base/resources.pb"
+"base/native.pb"
+"base/assets.pb"
+"base/assets/"
+"base/lib/"
+"base/res/"
+
+# === Compression method values (u16 LE) ===
+# Source: APPNOTE.TXT §4.4.5
+zip_method_stored="\x00\x00"
+zip_method_deflate="\x08\x00"
+
+# === ZIP version-needed-to-extract (u16 LE) ===
+# 20 = 2.0 (default deflate); 45 = 4.5 (ZIP64).
+zip_version_20="\x14\x00"
+zip_version_45="\x2d\x00"
+
+# === Header binding strings ===
+"X-Android-APK-Signed"
+"SHA-256-Digest"
+"SHA-256-Digest-Manifest"
+"SHA-1-Digest"
+"Name: "
+"Manifest-Version: 1.0"
+"Signature-Version: 1.0"
+"Created-By: "

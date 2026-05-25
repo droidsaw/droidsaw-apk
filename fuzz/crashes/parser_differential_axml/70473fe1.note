@@ -1,0 +1,49 @@
+divergence (both-Ok, shape-diverged), 5th-iteration finding (true)
+post-32ef9a77-body-fits-fix. (The prior ee304f3d filing was a
+transient artifact; both d4dc7003 + ee304f3d now pass post-fix.)
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/70473fe1
+
+Shape:
+  production: AxmlParseShape {
+    string_count: 10, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle:     AxmlParseShape {
+    string_count: 12, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+
+Off-by-2 on string_count: production=10, oracle=12. element_count,
+attribute_count_total, root_element_name all match.
+
+Candidate causes:
+  (a) Oracle's STRING_POOL handler doesn't break at the same point
+      as production. Production's loop:
+        for i in 0..string_count {
+          let Some(stride) = i.checked_mul(4).and_then(|s|
+                              s.checked_add(header_size)) else { break };
+          let Ok(entry) = slice_at(data, offset_pos, 4, ...) else
+                          { break };
+          let Some(abs_offset) = strings_start.checked_add(str_offset)
+                                  else { break };
+          if abs_offset >= data.len() { result.push(""); continue }
+          ... decode + push ...
+        }
+      Oracle mirrors these but may have a subtle ordering / bound
+      difference that lets 2 extra entries through.
+
+  (b) Production might be hitting bound_count Err for the loop count
+      and returning Err early — but the panic shows production
+      reported string_count=10, so it succeeded.
+
+  (c) Multi-pool input (3+ STRING_POOL chunks): production's
+      `strings = pool` REPLACE-on-each-chunk semantics mean
+      strings.len() = LAST pool's contents. Oracle's strings_raw.clear()
+      + push mirrors that. But if the LAST pool has 10 entries and
+      oracle reads 12, the per-entry walk has the 2-extra.
+
+Filed for next iteration. Pattern is now clear: each iteration finds
+a smaller off-by-N as the gauge converges.

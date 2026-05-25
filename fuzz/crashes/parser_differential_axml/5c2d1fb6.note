@@ -1,0 +1,58 @@
+divergence (both-Ok, shape-diverged), 7th-iteration finding
+post-9beab895-header-size-guard-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/5c2d1fb6
+
+Shape: only root_element_name differs.
+  production: root_element_name = Some("")
+  oracle:     root_element_name = Some("\0\u{8}\0\0")
+  Other fields: string_count=4 / element_count=1 /
+                attribute_count_total=0 — all match.
+
+Production decodes the same bytes as "" (empty); oracle decodes
+them as "\0\u{8}\0\0" (4-char string). Production's
+decode_utf8_string / decode_utf16_string at binary_xml.rs:1092 +
+:1164 use the chunk-bounded `data` with length-prefix-aware end
+clamping (saturating_add(byte_len).min(data.len())). Oracle's
+resolve_string uses Vec<u8> raw entries copied at chunk-read time
++ does separate length-prefix decoding.
+
+The mismatch is in the trim/decode pipeline — production's
+chunk-bounded byte slice ends earlier than oracle's 64-byte raw
+copy. Both then run through from_utf8 / from_utf16_lossy but on
+different byte ranges → different decoded strings.
+
+Fix shape: oracle's resolve_string should use the SAME byte-range
+production uses: read length-prefix → byte_len → read body[start
+..start+byte_len].min(data.len()-bounded) → from_utf8/16 on that
+exact range. Currently oracle stores 64 bytes per entry +
+re-decodes prefix-then-trim, which doesn't match production's
+saturating_add().min() shape on the chunk-bounded slice.
+
+Filed for next iteration. 7th round; convergence pattern: each
+round addresses a different production semantic the oracle didn't
+mirror.
+
+---
+RESOLVED 2026-05-24. Root cause: UTF-16 string-pool entries with
+embedded NUL chars decoded by the oracle as 4-char "\0\u{8}\0\0"
+when production's decode_utf16_string (binary_xml.rs:1176, NUL-char
+break at line 1239-1241) terminates on first NUL → decoded as "".
+
+Fix: replaced oracle's resolve_string + decode_utf8_lengths_prefix
++ decode_utf16_lengths_prefix helpers with new decode_utf8_chunk
+and decode_utf16_chunk inline helpers that mirror production's
+decode_utf8_string + decode_utf16_string exactly. Decode happens
+during chunk-walk into a Vec<String> (was Vec<Vec<u8>>); name_idx
+resolution is now a direct .get(idx).cloned() lookup.
+
+Verified against all 8 archived repros (95e2a607 / 6a0eb50a /
+21224870 / 32ef9a77 / ee304f3d / 70473fe1 / 9beab895 / 5c2d1fb6):
+all shapes match production.
+
+8th-iter sibling filed at f9fe479b.note (root-overwrite semantic
+mismatch — NOT an oracle bug; production silently overwrites root
+on multiple top-level START/END pairs; classified as production
+hardening question, not oracle convergence).

@@ -1,0 +1,131 @@
+# apk_xml.dict — libFuzzer dictionary for Android Binary XML (AXML).
+#
+# Used by: fuzz_binary_xml, fuzz_aab_decode_xml_node.
+#
+# Token provenance: chunk-type constants from droidsaw-apk/src/binary_xml.rs;
+# attribute/element names from AndroidManifest.xml DTD (AOSP
+# frameworks/base/core/res/res/values/attrs_manifest.xml).
+#
+# Format reference: AOSP frameworks/base/libs/androidfw/include/androidfw/ResourceTypes.h
+
+# === AXML file magic ===
+# Source: droidsaw-apk/src/binary_xml.rs:385 — expected: &[0x03, 0x00, 0x08, 0x00]
+# This is the RES_XML_TYPE chunk header (0x0003) + sizeof header (0x0008).
+axml_magic="\x03\x00\x08\x00"
+
+# === Chunk-type constants (u16 LE) ===
+# Source: droidsaw-apk/src/binary_xml.rs:125-136
+chunk_string_pool="\x01\x00"
+chunk_resource_ids="\x80\x01"
+chunk_start_namespace="\x00\x01"
+chunk_end_namespace="\x01\x01"
+chunk_start_element="\x02\x01"
+chunk_end_element="\x03\x01"
+chunk_cdata="\x04\x01"
+# Note: `axml_magic` above already covers RES_XML_TYPE (0x0003) as the
+# leading 2 bytes of the file-magic anchor (binary_xml.rs:385). There is
+# no standalone chunk_type=0x0003 constant in production dispatch, so no
+# separate token here.
+
+# === String pool flag bits ===
+# Source: ResourceTypes.h ResStringPool_header.flags
+# 0x0001 SORTED_FLAG; 0x0100 UTF8_FLAG.
+strpool_sorted="\x01\x00"
+strpool_utf8="\x00\x01"
+
+# === Resource value types (Res_value.dataType, u8) ===
+# Source: ResourceTypes.h Res_value::TYPE_*.
+type_null="\x00"
+type_reference="\x01"
+type_attribute="\x02"
+type_string="\x03"
+type_float="\x04"
+type_dimension="\x05"
+type_fraction="\x06"
+type_dynamic_reference="\x07"
+type_first_int="\x10"
+type_int_dec="\x10"
+type_int_hex="\x11"
+type_int_boolean="\x12"
+type_int_color_argb8="\x1c"
+type_int_color_rgb8="\x1d"
+
+# === AndroidManifest element tags ===
+"manifest"
+"application"
+"activity"
+"activity-alias"
+"service"
+"receiver"
+"provider"
+"intent-filter"
+"action"
+"category"
+"data"
+"meta-data"
+"permission"
+"permission-group"
+"permission-tree"
+"uses-permission"
+"uses-permission-sdk-23"
+"uses-feature"
+"uses-library"
+"uses-sdk"
+"compatible-screens"
+"supports-screens"
+"supports-gl-texture"
+"queries"
+"package"
+
+# === Common Android attribute names ===
+"name"
+"label"
+"icon"
+"theme"
+"exported"
+"enabled"
+"permission"
+"process"
+"taskAffinity"
+"launchMode"
+"screenOrientation"
+"configChanges"
+"authorities"
+"grantUriPermissions"
+"scheme"
+"host"
+"port"
+"path"
+"pathPattern"
+"pathPrefix"
+"mimeType"
+"sharedUserId"
+"versionCode"
+"versionName"
+"targetSdkVersion"
+"minSdkVersion"
+"maxSdkVersion"
+"allowBackup"
+"debuggable"
+"networkSecurityConfig"
+"usesCleartextTraffic"
+"requestLegacyExternalStorage"
+
+# === Common intent actions ===
+"android.intent.action.MAIN"
+"android.intent.action.VIEW"
+"android.intent.action.SEND"
+"android.intent.action.SENDTO"
+"android.intent.action.BOOT_COMPLETED"
+"android.intent.action.PACKAGE_ADDED"
+
+# === Common intent categories ===
+"android.intent.category.LAUNCHER"
+"android.intent.category.DEFAULT"
+"android.intent.category.BROWSABLE"
+"android.intent.category.HOME"
+
+# === Standard XML namespaces ===
+"http://schemas.android.com/apk/res/android"
+"http://schemas.android.com/tools"
+"http://schemas.android.com/apk/distribution"

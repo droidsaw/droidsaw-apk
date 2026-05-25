@@ -1,0 +1,205 @@
+[package]
+name = "droidsaw-apk-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+[dependencies.droidsaw-apk]
+path = ".."
+
+[[bin]]
+name = "fuzz_apk_parse"
+path = "fuzz_targets/fuzz_apk_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dex_sdk_versions_fallback"
+path = "fuzz_targets/fuzz_dex_sdk_versions_fallback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_signing_sf"
+path = "fuzz_targets/fuzz_signing_sf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_v1_orphan_zip_entry"
+path = "fuzz_targets/fuzz_v1_orphan_zip_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_binary_xml"
+path = "fuzz_targets/fuzz_binary_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_arsc"
+path = "fuzz_targets/fuzz_arsc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_signing_block"
+path = "fuzz_targets/fuzz_signing_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_manifest_heuristics"
+path = "fuzz_targets/fuzz_manifest_heuristics.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parser_differential_axml"
+path = "fuzz_targets/parser_differential_axml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parser_differential_axml_permissive_recovery_combinatorial"
+path = "fuzz_targets/parser_differential_axml_permissive_recovery_combinatorial.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parser_differential_arsc"
+path = "fuzz_targets/parser_differential_arsc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_tail"
+path = "fuzz_targets/scan_tail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_detect_signing_block"
+path = "fuzz_targets/fuzz_detect_signing_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_elf_parse"
+path = "fuzz_targets/fuzz_elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_aab_decode_xml_node"
+path = "fuzz_targets/fuzz_aab_decode_xml_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_obfuscation_analyze"
+path = "fuzz_targets/fuzz_obfuscation_analyze.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_v1_pkcs7"
+path = "fuzz_targets/fuzz_v1_pkcs7.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_yara_scan_with_skip"
+path = "fuzz_targets/fuzz_yara_scan_with_skip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_yara_prefilter"
+path = "fuzz_targets/fuzz_yara_prefilter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_v4_sidecar"
+path = "fuzz_targets/fuzz_v4_sidecar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_apk_dex_extractor"
+path = "fuzz_targets/fuzz_apk_dex_extractor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_baseline_profile"
+path = "fuzz_targets/fuzz_baseline_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_subject_dn"
+path = "fuzz_targets/fuzz_subject_dn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_xapk_parse"
+path = "fuzz_targets/fuzz_xapk_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parse_multiple"
+path = "fuzz_targets/fuzz_parse_multiple.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+
+# The parent `droidsaw` workspace `Cargo.toml` applies
+# the same patch. This fuzz crate declares `[workspace]` to stay out of that
+# workspace (fuzz targets aren't a workspace member), so we have to repeat the
+# patch here, otherwise `droidsaw-apk` would pull `droidsaw-common` from
+# crates.io — which is stale relative to what `droidsaw-apk` actually calls.
+#
+# Path is relative to this Cargo.toml (main checkout: droidsaw-apk/fuzz/).
+# Worktrees living under `droidsaw-apk/.claude/worktrees/<name>/fuzz/` must
+# update the `..`-depth accordingly before running cargo fuzz from there.
+[patch.crates-io]
+droidsaw-common = { path = "../../droidsaw-common" }

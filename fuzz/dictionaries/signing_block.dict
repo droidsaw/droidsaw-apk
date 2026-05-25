@@ -1,0 +1,66 @@
+# signing_block.dict — libFuzzer dictionary for APK Signing Block parsers.
+#
+# Used by: fuzz_signing_block, fuzz_detect_signing_block, fuzz_v1_pkcs7,
+# fuzz_v4_sidecar, fuzz_subject_dn.
+#
+# Token provenance: signing block magic + scheme IDs from
+# droidsaw-apk/src/signing/mod.rs:598-710; PKCS#7 OID + ASN.1 markers
+# from AOSP frameworks/base/core/java/android/util/apk/ApkSignatureSchemeV2Verifier.java.
+#
+# Format reference: https://source.android.com/docs/security/features/apksigning
+
+# === APK Signing Block magic (16 bytes ASCII) ===
+# Source: droidsaw-apk/src/signing/mod.rs:624 — b"APK Sig Block 42"
+apk_sig_block_magic="APK Sig Block 42"
+
+# === Signing scheme IDs (u32 LE — read via .get(0..4).to_le_bytes()) ===
+# Source: droidsaw-apk/src/signing/mod.rs:710 — 0x7109871a => v2 dispatch
+v2_scheme_id="\x1a\x87\x09\x71"
+v3_scheme_id="\xc0\x68\x53\xf0"
+v31_scheme_id="\x61\xad\x93\x1b"
+
+# === V4 sidecar magic ===
+# Source: AOSP libs/incfs/SigningInfo.h — apk-v4 sidecar starts with 0x42424242 ASCII.
+v4_sidecar_magic="\x42\x42\x42\x42"
+
+# === PKCS#7 ASN.1 OID byte strings (DER-encoded) ===
+# Source: RFC 5652 + RFC 3279. Each OID is the DER-encoded value bytes
+# (without the tag/length prefix; the dictionary boost matters most for
+# the actual byte sequence libFuzzer needs to discover).
+# 1.2.840.113549.1.7.2  signed-data
+oid_pkcs7_signed_data="\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+# 1.2.840.113549.1.1.1  rsaEncryption
+oid_rsa_encryption="\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+# 1.2.840.113549.1.1.11 sha256WithRSAEncryption
+oid_sha256_with_rsa="\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b"
+# 1.2.840.10045.2.1   ec public key
+oid_ec_public_key="\x2a\x86\x48\xce\x3d\x02\x01"
+# 1.2.840.10045.4.3.2 ecdsa-with-SHA256
+oid_ecdsa_with_sha256="\x2a\x86\x48\xce\x3d\x04\x03\x02"
+# 2.16.840.1.101.3.4.2.1 sha256
+oid_sha256="\x60\x86\x48\x01\x65\x03\x04\x02\x01"
+
+# === DER tag bytes ===
+asn1_sequence="\x30"
+asn1_set="\x31"
+asn1_oid="\x06"
+asn1_octet_string="\x04"
+asn1_integer="\x02"
+asn1_bit_string="\x03"
+asn1_utf8_string="\x0c"
+asn1_printable_string="\x13"
+
+# === Standard X.509 subject DN attribute OIDs (1-byte trailing) ===
+# 2.5.4.3 commonName  2.5.4.6 countryName  2.5.4.10 organizationName
+oid_cn="\x55\x04\x03"
+oid_c="\x55\x04\x06"
+oid_o="\x55\x04\x0a"
+oid_ou="\x55\x04\x0b"
+oid_st="\x55\x04\x08"
+oid_l="\x55\x04\x07"
+
+# === Manifest-side strings (cross-binding from MANIFEST.MF / *.SF) ===
+"X-Android-APK-Signed"
+"SHA-256-Digest-Manifest-Main-Attributes"
+"SHA-256-Digest-Manifest"
+"SHA-256-Digest"

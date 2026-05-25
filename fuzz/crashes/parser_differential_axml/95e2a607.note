@@ -1,0 +1,51 @@
+divergence (both-Ok, shape-diverged) on AXML differential, first real arm hit.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/95e2a607
+
+Shape divergence:
+  production: AxmlParseShape {
+    string_count: 3, element_count: 1, attribute_count_total: 5,
+    root_element_name: Some("\u{fffd}") // U+FFFD REPLACEMENT CHARACTER
+  }
+  oracle:     AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 8,
+    root_element_name: None
+  }
+
+The U+FFFD in production's root_element_name is a smoking-gun: production
+resolved a string-pool index to the Unicode replacement char, signalling
+a silent-fallback on bad UTF-8/UTF-16 decoding. The string_count and
+attribute_count_total disagreement is downstream of that.
+
+Triage TBD: either (a) production has a silent-replacement bug in
+decode_string_pool that should surface as Err (or as a Finding), or
+(b) the oracle's string-pool walk is too strict and dropped legitimate
+strings. Resolve before FF per the apk-naive-oracle-fuzz-axml-arsc
+mailbox FF-block gate (6d).
+
+---
+TRIAGED 2026-05-24. Verdict: (c) — a third option neither (a) nor (b)
+covered. The U+FFFD shape in the original note above came from a
+DIFFERENT input that libFuzzer saved-crashes deduplication didn't
+persist. The COMMITTED `95e2a607` blob shows a different divergence
+on re-inspection: production reads attr_count from a non-canonical
+START_ELEMENT chunk (declared header_size=8 instead of canonical 16)
+at chunk_start + declared_hdr + 12; oracle hardcoded body =
+chunk_start + 8 and read attr_count at body + 20 (= chunk_start + 28)
+assuming canonical attrExt-after-node-header layout. Production's
+behavior matches AOSP ResourceTypes.h: `body_start = pos +
+header_size` (binary_xml.rs:557) trusts the declared header_size as
+the boundary between ResChunk_header/node-header and attrExt fields.
+Oracle was wrong; fixed in the same commit that landed this note.
+
+Production's silent fallback on OOB string-pool indices (via
+unwrap_or_default rendering names as "") is intentional + matches
+AOSP runtime; the AXML_NON_CANONICAL_HEADER_SIZE and AXML_STRING_POOL
+_INDEX_OOB Findings surface the parser-quirks shape for the analyst.
+Not a production bug.
+
+With the guard, verification: the repro no longer panics the fuzz harness.
+60s smoke surfaces a different 2nd-iteration divergence (saved at
+sibling `6a0eb50a.note`) — element_count off-by-one; its own triage.

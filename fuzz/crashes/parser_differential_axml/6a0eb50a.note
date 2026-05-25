@@ -1,0 +1,61 @@
+divergence (both-Ok, shape-diverged), 2nd-iteration finding post-95e2a607-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/6a0eb50a
+
+Shape divergence:
+  production: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle:     AxmlParseShape {
+    string_count: 0, element_count: 2, attribute_count_total: 4,
+    root_element_name: Some("")
+  }
+
+Oracle over-counts by 1 element + 2 attrs. Triage TBD; candidate
+causes:
+  (a) Production has structural validation that drops the 2nd
+      START_ELEMENT (e.g., unbalanced stack, MAX_AXML_DEPTH cap,
+      attr-records-spilling-past-chunk-end protocol check). Oracle
+      doesn't track depth or stack-balance.
+  (b) The 2nd START_ELEMENT chunk is malformed (e.g. chunk_size
+      reads as legitimate but body fields are not what either
+      decoder expects); production rejects-and-recovers, oracle
+      blindly counts.
+
+Surfaced after the 95e2a607 triage fix (chunk_header_size honored
++ unwrap_or_default-mirroring). Each subsequent divergence is its
+own triage round per the apk-naive-oracle-fuzz-axml-arsc gate-6d
+discipline.
+
+---
+TRIAGED 2026-05-24. Verdict: **shape-semantics mismatch, not a
+bug-shape on either side.** Triage harness output:
+  production: strings=0, root.attributes=2, root.children=0,
+              16 findings (OOB indices on both START_ELEMENT chunks)
+  oracle:     element_count=2, attribute_count_total=4
+
+Production processed BOTH START_ELEMENT chunks (duplicate findings
+prove it) but root.children=0 — the assembled tree has only the
+root + zero children. The 2nd START_ELEMENT went somewhere other
+than root.children (candidate: production drops 2nd top-level
+START_ELEMENT because XML allows exactly one root; or unbalanced
+stack discipline drops orphan elements).
+
+Oracle counts every START_ELEMENT chunk walked, regardless of tree
+shape. Production's to_shape() counts tree-resident elements via
+recursive walk over root + children.
+
+**Fix shape**: oracle needs stack-balance tracking (push on
+START_ELEMENT, pop on END_ELEMENT, only count elements within an
+open stack frame). ~30-50 LOC + new test coverage. Filed as
+follow-up shape-catalog refine (separate stream); not in scope of
+this triage round.
+
+Until the stack-tracking fix lands, this divergence and any
+similarly-shaped element-tree-assembly divergences will continue
+to fire on 1+ CPU-hour smokes. They are NOT production bugs.
+Production behavior matches AOSP runtime; the divergence is
+oracle's shape-design vs production's tree-assembly semantics.

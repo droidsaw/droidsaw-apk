@@ -1,0 +1,31 @@
+DUPLICATE-OF-CLASS (multi-roots silent overwrite, filed at
+apk-axml-multiple-roots-silent-overwrite.md). Surfaced by the
+60s smoke after 9th-iter (76d113bc) fix; expected to continue
+surfacing until production is fixed.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/97aa5e22
+
+Shape:
+  prod_shape: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle_shape: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 0,
+    root_element_name: Some("")
+  }
+
+Same class as f9fe479b (2 sequential top-level START/END pairs;
+production silently overwrites root at binary_xml.rs:787-792).
+This instance is the opposite direction:
+  - f9fe479b: first chunk had 2 attrs, second had 0 → prod=0, oracle=2
+  - 97aa5e22: first chunk had 0 attrs, second had 2 → prod=2, oracle=0
+
+Both directions confirm the same root cause: production's
+root-overwrite drops the first element's sub-tree; oracle's
+root_closed gate keeps the first.
+
+NOT a new oracle convergence finding. Archived for evidence
+breadth on the class.

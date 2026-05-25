@@ -1,0 +1,166 @@
+version = 1
+
+# Tier-1 fixture corpus for droidsaw-apk. Each entry drives a synthesized
+# APK (via `tests/fixture_ratchet.rs::synth_fixture`) through `Apk::parse` +
+# `signing_info` + `decode_manifest`, flattens into `ApkFixtureSummary`, and
+# diffs against the committed `<name>/expected.json`.
+#
+# `source` field is required by `droidsaw-fixture-harness::FixtureEntry` but
+# unused by the hand-rolled driver — set to the logical name for readability.
+# Synthesis code lives in this crate, not under tests/fixtures/.
+
+[[fixture]]
+name = "minimal_valid"
+source = "minimal_valid/input.apk"
+status = "compile_pass"
+notes = "Baseline: ZIP with a single valid 12-byte zero-package resources.arsc."
+
+[[fixture]]
+name = "with_raw_manifest"
+source = "with_raw_manifest/input.apk"
+status = "compile_pass"
+notes = "AndroidManifest.xml present as raw bytes; decode_manifest returns None so identity fields stay absent."
+
+[[fixture]]
+name = "with_dex"
+source = "with_dex/input.apk"
+status = "compile_pass"
+notes = "classes.dex with valid 4-byte `dex\\n` magic; dex_count = 1."
+
+[[fixture]]
+name = "with_native_lib"
+source = "with_native_lib/input.apk"
+status = "compile_pass"
+notes = "lib/arm64-v8a/libhello.so with minimal 64-bit ELF header; native_lib_count = 1."
+
+[[fixture]]
+name = "unknown_chunk_arsc"
+source = "unknown_chunk_arsc/input.apk"
+status = "compile_pass"
+notes = "resources.arsc with an unknown chunk type after the ResTable header; strict-mode append_parse bails, parse_multiple records one `ResourceParseError` → resource_parse_errors = 1."
+
+[[fixture]]
+name = "with_baseline_profile"
+source = "with_baseline_profile/input.apk"
+status = "compile_pass"
+notes = "assets/dexopt/baseline.prof with minimal `pro\\0 010\\0` header; Apk::parse stashes raw bytes."
+
+[[fixture]]
+name = "manifest_not_first"
+source = "manifest_not_first/input.apk"
+status = "compile_pass"
+notes = "AndroidManifest.xml is the second ZIP entry (resources.arsc first); Apk::parse records a `ZipAnomalyKind::ManifestNotFirst` → zip_anomaly_count = 1."
+
+[[fixture]]
+name = "v1_signing_garbage"
+source = "v1_signing_garbage/input.apk"
+status = "compile_pass"
+notes = "META-INF/CERT.RSA holds non-PKCS#7 bytes; SigningInfo::from_pkcs7 Errs, signing_info() returns Err → signing_validity = 'signing_error' in summary."
+
+[[fixture]]
+name = "multi_native_libs"
+source = "multi_native_libs/input.apk"
+status = "compile_pass"
+notes = "lib/{arm64-v8a,x86_64,armeabi-v7a}/libhello.so — 3 native libs across 3 ABIs; native_lib_count = 3."
+
+[[fixture]]
+name = "multidex"
+source = "multidex/input.apk"
+status = "compile_pass"
+notes = "classes.dex + classes2.dex + classes3.dex, all with minimal valid `dex\\n` magic; dex_count = 3."
+
+[[fixture]]
+name = "v1_signed"
+source = "v1_signed/input.apk"
+status = "compile_pass"
+notes = "ZIP with META-INF/{MANIFEST.MF, CERT.SF, CERT.RSA} synthesized at test-time via ephemeral RSA-2048 + self-signed X.509 cert. droidsaw-apk::signing::extract_cert_from_pkcs7 walks the hand-rolled SignedData and captures the cert; v1_present = true, other scheme flags false, signing_validity = no_signers (v1-only path does not populate signers vec; validity is a v2+ concept). SignerInfo verification: v1_pkcs7_validity = verified."
+
+[[fixture]]
+name = "v1_signed_tampered"
+source = "v1_signed_tampered/input.apk"
+status = "compile_pass"
+notes = "Adversarial fixture for v1 PKCS#7 SignerInfo verification. Same shape as v1_signed but the SignerInfo `encryptedDigest` byte at offset 42 is XOR'd with 0xFF before PKCS#7 assembly. Cert remains intact (fingerprint pin still matches), but the RSA signature no longer verifies under the cert pubkey. Without the guard, this APK silently passed droidsaw's v1 audit; with the guard, v1_pkcs7_validity = signerinfo_invalid + Critical-severity V1_PKCS7_SIGNERINFO_INVALID finding. Other counts identical to v1_signed."
+
+[[fixture]]
+name = "v4_signed"
+source = "v4_signed/input.apk"
+status = "compile_pass"
+notes = "Minimal v4 signature stub dropped at `<apk_path>.idsig`; signing_info attaches the sidecar, v4_present = true."
+
+[[fixture]]
+name = "packer_zip_comment_smuggle"
+source = "packer_zip_comment_smuggle/input.apk"
+status = "compile_pass"
+notes = "ZIP EOCD comment field carries smuggled bytes (packer anti-analysis pattern). Tests that Apk::parse tolerates the anomaly. If zip_anomaly_count stays 0, that's a finding for future EOCD-comment detection work."
+
+[[fixture]]
+name = "packer_double_eocd"
+source = "packer_double_eocd/input.apk"
+status = "compile_pass"
+notes = "Two EOCD records appended (packer anti-analysis: forward-scanning readers see first layout, spec-compliant backward-scanners see trailing duplicate). Apk::parse uses backward scan; documents current behavior. If zip_anomaly_count stays 0, file a double-EOCD detection follow-up."
+
+[[fixture]]
+name = "debuggable_true"
+source = "debuggable_true/input.apk"
+status = "compile_pass"
+notes = "Synthesized valid AXML with `<application android:debuggable=\"true\"/>`; summary.debuggable = true."
+
+[[fixture]]
+name = "many_permissions"
+source = "many_permissions/input.apk"
+status = "compile_pass"
+notes = "Synthesized AXML with 30 `<uses-permission>` entries (stress-tests permission-list parsing); permission_count = 30."
+
+[[fixture]]
+name = "exported_component_heavy"
+source = "exported_component_heavy/input.apk"
+status = "compile_pass"
+notes = "Synthesized AXML with 10 `<activity android:exported=\"true\">` entries under `<application>`; exported_component_count = 10."
+
+[[fixture]]
+name = "locale_fallback_manifest"
+source = "locale_fallback_manifest/input.apk"
+status = "compile_pass"
+notes = "Synthesized AXML with `<application android:localeConfig=\"@0x7f040000\">` + nested locale-config `<meta-data>`; exercises manifest-tree-walker over locale-fallback shape."
+
+[[fixture]]
+name = "aab_base_module"
+source = "aab_base_module/input.apk"
+status = "compile_pass"
+notes = "Android App Bundle with BundleConfig.pb + base/manifest/AndroidManifest.xml (protobuf XmlNode) + base/dex/classes.dex. Apk::parse auto-detects via is_aab() and routes through parse_aab → sets manifest_tree."
+
+[[fixture]]
+name = "aab_feature_module"
+source = "aab_feature_module/input.apk"
+status = "compile_pass"
+notes = "AAB with base + feature1 dynamic module (manifest + dex per module). Parsed via parse_aab; only base is extracted in MVP (feature modules deferred per src/apk.rs:Self::parse_aab scope)."
+
+[[fixture]]
+name = "packer_aab_slash_bomb"
+source = "packer_aab_slash_bomb/input.apk"
+status = "compile_pass"
+notes = "Adversarial AAB with one entry named `///…///classes.dex` carrying 65000 consecutive slashes. Without the apk-side fix,: `aab_dex_module` would `.split('/').collect()` a ~65k-element Vec per call. With the guard: rejected by the empty-module guard without allocation. Parse succeeds; dex_count = 1 (base only), aab_feature_modules = [], zip_anomaly_count = 0."
+
+[[fixture]]
+name = "packer_eocd_comment_false_positive"
+source = "packer_eocd_comment_false_positive/input.apk"
+status = "compile_pass"
+notes = "Real APK with a 4 KB EOCD comment containing a literal `PK\\x05\\x06` magic at offset 2000. Without the apk-side fix,: `scan_tail_for_eocds` treats the in-comment magic as a second EOCD and fires `DoubleEocd`. With the guard: structural validation rejects the in-comment candidate (its 22-byte header is garbage comment bytes); only `SuspiciousEocdComment` fires. zip_anomaly_count = 1."
+
+[[fixture]]
+name = "packer_eocd_magic_flood"
+source = "packer_eocd_magic_flood/input.apk"
+status = "compile_pass"
+notes = "APK with 64 bytes of repeated `PK\\x05\\x06` magic appended past the real EOCD (16 signatures back-to-back). Without the guard: `scan_tail_for_eocds` returns 17 offsets → `DoubleEocd` fires. With the guard: all 16 trailing candidates fail structural validation (garbage cd_offset / comment_length); only the real EOCD counts, `DoubleEocd` does NOT fire. zip_anomaly_count = 0."
+
+[[fixture]]
+name = "v1_signed_signedattrs_unsorted"
+source = "v1_signed_signedattrs_unsorted/input.apk"
+status = "compile_pass"
+notes = "v1-signed APK; SignerInfo carries signedAttrs PRESENT with two attributes on the wire in non-canonical order (messageDigest before contentType). Signature computed over the canonical-sorted SET form per RFC 5652 §5.4 + X.690 §11.6. Without the guard `extract_first_signerinfo` re-tagged the wire body verbatim → verifier digested non-canonical → V1_PKCS7_NOT_VERIFIED. With the guard the walker canonical-sorts before re-tagging → digest matches → v1_pkcs7_validity = verified."
+
+[[fixture]]
+name = "packer_eocd_disk_number_nonzero"
+source = "packer_eocd_disk_number_nonzero/input.apk"
+status = "compile_pass"
+notes = "Minimal APK with EOCD total_entries=2, entries_on_this_disk=1 (mismatch). Per APPNOTE §4.4.24 single-volume APKs require the two to match; deviation is a packer/anti-analysis signal. disk_number != 0 and entries_on_this_disk mutations both break zip::ZipArchive parse; mutating total_entries (read but not iterated on) is the survivable one. Apk::parse surfaces ZipAnomalyKind::NonZeroDiskNumber; zip_anomaly_count = 1."

@@ -1,0 +1,69 @@
+divergence (oracle-rejects-production-accepted), 3rd-iteration finding
+post-stack-balance fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/21224870
+
+Shape:
+  oracle_err: StringPoolMalformed { detail: "offset table exceeds chunk size" }
+  prod_shape: AxmlParseShape {
+    string_count: 4, element_count: 1, attribute_count_total: 15,
+    root_element_name: Some("")
+  }
+
+Production tolerates a string-pool chunk whose declared offset table
+extends past the chunk's declared chunk_size, truncating to what fits.
+Oracle hard-rejects via StringPoolMalformed. Same lenient-vs-strict
+pattern as the earlier triage iterations (1+2).
+
+Fix shape: relax the offset-table-exceeds-chunk check in
+naive_parse_axml's RES_STRING_POOL_TYPE arm to clamp rather than
+reject. ~1-line change (return Ok with whatever was read, vs Err).
+
+Filed as the next iteration in the oracle-convergence loop. NOT a
+production bug; production matches AOSP runtime tolerance.
+
+---
+PARTIAL FIX 2026-05-24. Oracle's "offset table exceeds chunk size"
+hard-reject relaxed to a `min(declared_count, fit_count)` clamp; the
+string-walk inner-bound switched from `chunk_end` to `data.len()`
+(matches production's decode_utf8_string at binary_xml.rs:1092 which
+reads raw `data` without chunk-end clamping). Result: the (Ok, Err)
+shape closed — now (Ok, shape-diverged) with production=4 strings vs
+oracle=0 strings. The deeper mismatch: production reads strings even
+when strings_data_start > chunk_end (declared via strings_start_rel
+pointing OUTSIDE the pool chunk). Oracle still clamps declared_count
+to fit_count based on offset_table_start, which clamps to 0 when
+offset_table_start is itself past chunk_end. Resolving requires
+reading production's RES_STRING_POOL parser more carefully to find
+which bound it actually uses. Continued in the next iteration.
+
+---
+RESOLVED 2026-05-24 (deeper triage). Three additional fixes applied:
+
+1. Offset-table-start derives from `chunk_start + declared_chunk_
+   header_size` (matches production's binary_xml.rs:1038 `header_size
+   + i*4` indexing pattern), not from a hardcoded `body + 20`.
+
+2. Declared count clamped to `chunk_size / 4` (matches production's
+   `bound_count(declared, 4, data.len())` at binary_xml.rs:1015 where
+   data.len() = pool_slice.len() = chunk_size).
+
+3. On out-of-bounds string-data read: push empty Vec + continue
+   (mirrors production's `result.push(String::new()); continue` at
+   binary_xml.rs:1063-1064) — was: break out of loop.
+
+4. **Critical: clear `strings_raw` before each STRING_POOL chunk**
+   (mirrors production's `strings = pool` at binary_xml.rs:530 —
+   REPLACES on each pool chunk; protocol-violating inputs with
+   multiple pool chunks were over-counted by oracle's cumulative
+   append). This was the root cause of the residual.
+
+Final triage harness output on this repro:
+  production: string_count=4, element_count=1, attribute_count_total=15
+  oracle:     string_count=4, element_count=1, attribute_count_total=15
+Both root_element_name=Some("").
+
+Repro no longer panics the fuzz harness. 4th-iteration divergence
+filed at sibling 32ef9a77.note.

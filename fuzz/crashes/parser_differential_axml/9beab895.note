@@ -1,0 +1,37 @@
+divergence (both-Ok, shape-diverged), 6th-iteration finding post-70473fe1-chunk-end-bound-fix.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/9beab895
+
+Shape:
+  production: AxmlParseShape {
+    string_count: 0, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+  oracle:     AxmlParseShape {
+    string_count: 4, element_count: 1, attribute_count_total: 2,
+    root_element_name: Some("")
+  }
+
+Off-by-4: oracle reads 4 strings; production reports 0. element_count
++ attribute_count_total + root_element_name all match.
+
+Production string_count=0 with no Err suggests one of:
+  (a) The LAST STRING_POOL chunk's declared count is 0 (Production
+      replaces strings on each pool; final pool with declared=0
+      yields empty vec).
+  (b) decode_string_pool returned Ok with empty Vec because
+      bound_count failed gracefully and the function early-exited
+      via a path I haven't traced.
+  (c) A different code path inside decode_string_pool that doesn't
+      mirror oracle's strings_raw.push semantics.
+
+NOTE the convergence is non-monotonic: 5th iter was off-by-2,
+6th is off-by-4 (larger). Iterations remain bounded in absolute
+terms (≤ a few entries) but the gauge is finding new shape-classes
+of divergence rather than monotonically shrinking the same shape.
+
+Filed for next round. Pattern of 6 iterations + ~30 min/iter
+suggests convergence to true flat may take several more sessions
+of triage-fix-smoke cycles.
