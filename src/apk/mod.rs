@@ -38,10 +38,14 @@ use finding_classify::*;
 
 mod anomaly;
 pub use anomaly::{
-    eocd_disk_fields_anomalous, parse_eocd_disk_fields, scan_tail_bytes, EocdDiskFields,
-    ZipAnomaly, ZipAnomalyKind,
+    eocd_disk_fields_anomalous, lfh_central_anomalies, parse_cd_fixed_fields,
+    parse_eocd_disk_fields, parse_lfh_fixed_fields, scan_tail_bytes, EocdDiskFields,
+    ZipAnomaly, ZipAnomalyKind, ZipEntryFixedFields,
 };
-use anomaly::{enumerate_cd_entry_names, extract_canonical_eocd_disk_fields, scan_tail_for_eocds};
+use anomaly::{
+    detect_leading_non_zip_bytes, detect_lfh_central_diffs, enumerate_cd_entry_names,
+    extract_canonical_eocd_disk_fields, scan_tail_for_eocds,
+};
 
 mod classifier;
 mod aab_audit;
@@ -1460,6 +1464,36 @@ impl Apk {
                             fields.disk_with_cd_start,
                             fields.entries_on_this_disk,
                             fields.total_entries,
+                        ),
+                    });
+                }
+
+                // Local-file-header vs central-directory differential
+                // (BadPack size/method mangling; Oblivion encryption
+                // flag). A bounded raw-LFH reader seeks to each entry's
+                // header_start and diffs the on-disk LFH fixed fields
+                // against zip-rs's CD-authoritative view. Best-effort:
+                // never panics on adversarial offsets, returns an empty
+                // Vec on any failure rather than poisoning the parse.
+                apk.zip_anomalies
+                    .append(&mut detect_lfh_central_diffs(path.as_ref()));
+
+                // Leading-bytes pre-flight (Janus generalization +
+                // polymock content-type evasion). The archive already
+                // parsed (valid trailing EOCD); if its first bytes are
+                // not a ZIP signature the file is a content-type-evasion
+                // polyglot. The `dex\n` Janus shape is deferred to
+                // JANUS_DEX_PREFIX (producer-side dedup).
+                if let Some(first_bytes) = detect_leading_non_zip_bytes(path.as_ref()) {
+                    let hex = first_bytes
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    apk.zip_anomalies.push(ZipAnomaly {
+                        kind: ZipAnomalyKind::LeadingNonZipBytes { first_bytes },
+                        detail: format!(
+                            "{apk_prefix}: file does not begin with a ZIP signature (first bytes: {hex}) but parses via its trailing EOCD — content-type-evasion polyglot (CWE-436); on-device exec requires a v1-only / unsigned / side-load context since v2/v3 signing is offset-anchored",
                         ),
                     });
                 }

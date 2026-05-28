@@ -418,6 +418,17 @@ impl super::Apk {
                 ZipAnomalyKind::DuplicateSplitPrefix { .. } => None,
                 ZipAnomalyKind::MalformedCertEnvelope { .. } => None,
                 ZipAnomalyKind::BaseSplitNotFirst { .. } => None,
+                // LFH-vs-CD differential (BadPack / Oblivion) + leading-
+                // bytes polyglot — severity classification + finding ids
+                // (APK_ZIP_LFH_SIZE_MISMATCH / APK_ZIP_LFH_METHOD_MISMATCH
+                // / APK_ZIP_ENCRYPTION_FLAG_SET / APK_ZIP_LEADING_NON_ZIP_BYTES)
+                // owned by the top binary's `collect_apk_findings`
+                // translation site, same as the DoubleEocd / NonZeroDiskNumber
+                // precedent. Skip here.
+                ZipAnomalyKind::LfhCentralSizeMismatch { .. } => None,
+                ZipAnomalyKind::LfhCentralMethodMismatch { .. } => None,
+                ZipAnomalyKind::EncryptionFlagSet { .. } => None,
+                ZipAnomalyKind::LeadingNonZipBytes { .. } => None,
             }) else {
                 continue;
             };

@@ -204,6 +204,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "lfh_central"
+path = "fuzz_targets/lfh_central.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]
 
