@@ -77,6 +77,9 @@ const WEBVIEW_MAX_TOTAL: u64 = 256 * 1024 * 1024;
 const HERMES_MAGIC: [u8; 4] = [0xc6, 0x1f, 0xbc, 0x03];
 /// DEX magic prefix
 const DEX_MAGIC: [u8; 4] = *b"dex\n";
+/// CompactDex (CDEX) magic — Android 9+ (API 28). ART runs CDEX natively;
+/// standard tools (baksmali, jadx, droidsaw DEX parser) cannot read it.
+const CDEX_MAGIC: [u8; 5] = *b"cdex\0";
 
 /// Cap on the number of distinct feature-module names recorded on
 /// `Apk::aab_feature_modules`. Bounds allocation against crafted AABs
@@ -343,6 +346,9 @@ pub struct Apk {
     /// Google Play Instant. These are precompiled DEX with full class
     /// and method name tables, defeating R8 minification.
     pub asset_dexopt_paths: Vec<String>,
+    /// CWE-436 — CompactDex (CDEX) entries in a `classes*.dex` slot.
+    /// ART (API 28+) runs CDEX natively; standard DEX tools cannot read it.
+    pub cdex_dex_paths: Vec<String>,
     /// E.3 — raw bytes of the first `baseline.prof` encountered. Stored
     /// so `audit_security` can feed them through
     /// [`crate::baseline_profile::parse`] without re-opening the ZIP.
@@ -747,6 +753,7 @@ impl Apk {
             proguard_mapping_paths: Vec::new(),
             baseline_profile_paths: Vec::new(),
             asset_dexopt_paths: Vec::new(),
+            cdex_dex_paths: Vec::new(),
             baseline_profile_raw: None,
             accessibility_services: Vec::new(),
             backend_vendors: std::collections::BTreeSet::new(),
@@ -903,6 +910,9 @@ impl Apk {
                         data: buf,
                         stats,
                     });
+                } else if buf.len() >= 5 && buf[0..5] == CDEX_MAGIC {
+                    apk.cdex_dex_paths
+                        .push(format!("{apk_prefix}:{name}"));
                 }
             }
         }
@@ -1124,6 +1134,7 @@ impl Apk {
             proguard_mapping_paths: Vec::new(),
             baseline_profile_paths: Vec::new(),
             asset_dexopt_paths: Vec::new(),
+            cdex_dex_paths: Vec::new(),
             baseline_profile_raw: None,
             accessibility_services: Vec::new(),
             backend_vendors: std::collections::BTreeSet::new(),
@@ -1272,6 +1283,7 @@ impl Apk {
                             || lower.ends_with(".vdex")
                             || lower.ends_with(".odex")
                             || lower.ends_with(".art")
+                            || lower.ends_with(".cdex")
                             || lower.starts_with("assets/dexopt/")
                             || lower.contains("/assets/dexopt/");
                         // Don't double-count baseline profiles that happen
@@ -1543,6 +1555,11 @@ impl Apk {
                             data: buf,
                             stats,
                         });
+                    } else if buf.len() >= 5 && buf[0..5] == CDEX_MAGIC {
+                        // CompactDex (CDEX) — ART 9+ runs natively; standard
+                        // tools (baksmali/jadx/droidsaw) cannot parse it.
+                        apk.cdex_dex_paths
+                            .push(format!("{}:{}", apk_prefix, name));
                     }
                     continue;
                 }
@@ -2479,6 +2496,7 @@ impl Apk {
             proguard_mapping_paths: Vec::new(),
             baseline_profile_paths: Vec::new(),
             asset_dexopt_paths: Vec::new(),
+            cdex_dex_paths: Vec::new(),
             baseline_profile_raw: None,
             accessibility_services: Vec::new(),
             backend_vendors: std::collections::BTreeSet::new(),

@@ -452,6 +452,27 @@ impl super::Apk {
                     .with_cwe(538));
         }
 
+        // CWE-436 — CompactDex (CDEX) in classes*.dex slot.
+        // ART (API 28+) runs CDEX natively; baksmali/jadx/droidsaw
+        // DEX parser all reject it. Analyst sees an empty DEX; device
+        // runs compiled code — interpretation conflict.
+        if !self.cdex_dex_paths.is_empty() {
+            findings.push(crate::manifest::Finding::new(
+                "APK_DEX_COMPACT_FORMAT",
+                droidsaw_common::Layer::Apk,
+                crate::manifest::Severity::Medium,
+                format!(
+                    "CompactDex (CDEX) entry in classes*.dex slot ({} file(s)): {}. \
+                     ART 9+ (API 28+) runs CDEX natively but standard DEX tools \
+                     (baksmali, jadx, droidsaw) cannot read it — analyst sees no \
+                     code while the device executes it.",
+                    self.cdex_dex_paths.len(),
+                    self.cdex_dex_paths.join(", ")
+                ),
+            )
+            .with_cwe(436));
+        }
+
         // E.6 DEX source file leak — R8 minified the class names but
         // the SourceFile attributes still reference the original
         // `.kt` / `.java` file names. Summarize: show count and a few
