@@ -1741,8 +1741,9 @@ fn manifest_lenient_recovery_succeeds_and_reports_skipped_chunk() {
     // Lenient parse: Manifest level — recovers package name + relays
     // the skipped-chunk list to the caller (the MCP wire-up reads this
     // tuple to populate `_meta.warnings`).
-    let (manifest, unknown) = Manifest::from_binary_xml_with_config(&raw, &ParseConfig::lenient())
-        .expect("lenient manifest parse must recover");
+    let (manifest, unknown, _findings) =
+        Manifest::from_binary_xml_with_config(&raw, &ParseConfig::lenient())
+            .expect("lenient manifest parse must recover");
     assert_eq!(
         manifest.package, "com.example.lenient",
         "package recovered through the skip"
@@ -1808,6 +1809,29 @@ fn axml_non_canonical_header_size_parses_and_finding_emitted() {
         nc.detail.contains("expected 16"),
         "Finding detail must record canonical value: {}",
         nc.detail
+    );
+}
+
+/// The same non-canonical-header_size fixture, driven through the full
+/// `Manifest::from_binary_xml_with_config` path. The fixture parses to a
+/// valid `<manifest>` root, so the fn returns `Ok`; the AXML finding
+/// computed during decode must cross the function boundary as the third
+/// tuple element. This is the data-availability contract the audit
+/// pipeline depends on.
+#[test]
+fn manifest_from_binary_xml_returns_axml_findings() {
+    use droidsaw_apk::manifest::Manifest;
+    let raw = std::fs::read("tests/fixtures/adversarial/binary_xml/non_canonical_header_size.bin")
+        .expect("fixture must be checked in");
+    let (_manifest, _unknown, findings) =
+        Manifest::from_binary_xml_with_config(&raw, &ParseConfig::lenient())
+            .expect("non-canonical fixture parses to a root, so the manifest path returns Ok");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.id == "AXML_NON_CANONICAL_HEADER_SIZE"),
+        "the AXML finding must cross the from_binary_xml_with_config boundary as the third element; got ids: {:?}",
+        findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>()
     );
 }
 

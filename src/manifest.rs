@@ -481,31 +481,37 @@ impl Manifest {
     /// [`BinaryXml::unknown_chunks`] field.
     pub fn from_binary_xml(data: &[u8]) -> crate::error::Result<Self> {
         Self::from_binary_xml_with_config(data, &crate::config::ParseConfig::strict())
-            .map(|(m, _)| m)
+            .map(|(m, _, _)| m)
     }
 
     /// Parse from raw binary XML bytes with an explicit
-    /// [`crate::config::ParseConfig`]. Returns the parsed manifest plus
-    /// the list of unknown chunks the lenient path skipped (empty in
-    /// strict mode — that path is unreachable since strict returns
-    /// `Err` on the first unknown chunk).
+    /// [`crate::config::ParseConfig`]. Returns the parsed manifest, the
+    /// list of unknown chunks the lenient path skipped (empty in strict
+    /// mode — that path is unreachable since strict returns `Err` on the
+    /// first unknown chunk), and the AXML findings the decode emitted
+    /// (e.g. [`crate::binary_xml::AXML_NON_CANONICAL_HEADER_SIZE`]).
     ///
-    /// The companion list lets the MCP `manifest` tool surface
+    /// The unknown-chunk list lets the MCP `manifest` tool surface
     /// `_meta.warnings` and the audit pipeline emit
-    /// `COMMERCIAL_OBFUSCATOR_DETECTED` without re-parsing.
+    /// `COMMERCIAL_OBFUSCATOR_DETECTED`. The findings list carries the
+    /// post-decode AXML diagnostics across the function boundary so the
+    /// audit pipeline can surface them; they are returned only when the
+    /// manifest builds (this fn returns `Err` when there is no root, so a
+    /// finding on decode-ok-but-no-root AXML is not surfaced here).
     pub fn from_binary_xml_with_config(
         data: &[u8],
         cfg: &crate::config::ParseConfig,
-    ) -> crate::error::Result<(Self, Vec<crate::config::UnknownChunk>)> {
+    ) -> crate::error::Result<(Self, Vec<crate::config::UnknownChunk>, Vec<Finding>)> {
         use crate::error::{ApkError, ParseLayer};
         let xml = BinaryXml::decode_with_config(data, cfg)?;
         let unknown_chunks = xml.unknown_chunks.clone();
+        let findings = xml.findings.clone();
         let root = xml.root.as_ref().ok_or_else(|| ApkError::Structural {
             layer: ParseLayer::AndroidXml,
             detail: "no root element".into(),
         })?;
         let manifest = Self::from_xml_element(root)?;
-        Ok((manifest, unknown_chunks))
+        Ok((manifest, unknown_chunks, findings))
     }
 
     /// Parse from an already-decoded `XmlElement` tree. Shared entry
