@@ -93,7 +93,8 @@ impl super::Apk {
 
         let mut mismatched: Vec<String> = Vec::new();
         let mut missing_from_zip: Vec<String> = Vec::new();
-        // Master Key II / CVE-2014-1709 class: non-META-INF/ ZIP entries
+        // Master Key II class (Forristal/Bluebox 2013; AOSP bug 9695860):
+        // non-META-INF/ ZIP entries
         // that have no MANIFEST.MF stanza ship unsigned. AOSP-old loads
         // orphan DEX through multidex and reads orphan assets directly,
         // so the v1 signature does not cover what executes.
@@ -211,8 +212,8 @@ impl super::Apk {
         }
 
         // §C-6: orphan ZIP entries outside META-INF/ that have no
-        // MANIFEST.MF stanza. Critical (CVE-2014-1709 / Master Key II
-        // class) because AOSP-old loads orphan DEX through multidex
+        // MANIFEST.MF stanza. Critical (Master Key II class — Forristal/Bluebox
+        // 2013; AOSP bug 9695860) because AOSP-old loads orphan DEX through multidex
         // and reads orphan assets directly — the v1 signature does
         // not cover bytes the runtime actually executes.
         if !orphan_zip_entries.is_empty() {
@@ -224,7 +225,8 @@ impl super::Apk {
                     format!(
                         "{} ZIP entries outside META-INF/ have no MANIFEST.MF stanza \
                          and are therefore not covered by the v1 signature (e.g. {}). \
-                         CVE-2014-1709 / Master Key II class — Android-old loads \
+                         Master Key II class (Forristal/Bluebox 2013; AOSP bug \
+                         9695860) — Android-old loads \
                          orphan DEX through multidex and reads orphan assets.",
                         orphan_zip_entries.len(),
                         orphan_zip_entries
@@ -301,7 +303,7 @@ mod tests {
     /// Build a synthetic APK with the supplied entries. `signed_entries`
     /// are listed in MANIFEST.MF with correct digests; `orphan_entries`
     /// are written to the ZIP but absent from MANIFEST.MF (the
-    /// Master Key II / CVE-2014-1709 shape).
+    /// Master Key II shape — Forristal/Bluebox 2013; AOSP bug 9695860).
     fn make_apk(
         signed_entries: &[(&str, &[u8])],
         orphan_entries: &[(&str, &[u8])],

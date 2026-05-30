@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Correct Master Key II CVE attribution in `manifest_mf_audit`. CVE-2014-1709
+  was a RESERVED placeholder with no NVD record; the attack is now attributed
+  to Forristal / Bluebox 2013 + AOSP bug 9695860 in both doc-comments and the
+  runtime `Finding.detail` string.
+
 ## [1.0.0] - 2026-05-25
 
 ### Added

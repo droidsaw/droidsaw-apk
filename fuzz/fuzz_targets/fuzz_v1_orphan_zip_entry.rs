@@ -1,6 +1,6 @@
 #![no_main]
 
-// §C-6 (CVE-2014-1709 / Master Key II class) audit-side fuzz target.
+// §C-6 (Master Key II class; Forristal/Bluebox 2013, AOSP bug 9695860) audit-side fuzz target.
 // `Apk::audit_v1_manifest_mf` enumerates the ZIP entries and the
 // MANIFEST.MF stanzas and emits `V1_UNSIGNED_ENTRY` Critical CWE-345
 // when a non-META-INF/ non-directory ZIP entry has no MANIFEST.MF
