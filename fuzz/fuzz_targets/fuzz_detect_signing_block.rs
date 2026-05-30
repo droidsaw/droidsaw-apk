@@ -11,9 +11,19 @@
 // paths (no v2_present / v3_present / v4_present false-flag) or graceful
 // detection on well-formed signing blocks — never panic.
 //
-// Invariant 2 (structural — no duplicate signing_block IDs): every ID
-// recorded in `signing_block_ids` is unique. A duplicate indicates the
-// pair-walk looped over the same block twice, which is a parser logic bug.
+// Invariant 2 (structural — walk-advance length bound): the pair-walk records
+// at most one ID per 8 input bytes. Duplicate IDs in `signing_block_ids` are
+// NOT a bug: the block is an ID→value store and a repeated ID is an
+// AOSP-tolerated, first-wins state that droidsaw surfaces as
+// DUPLICATE_SIGNING_BLOCK_ID. A re-read of the same block is structurally
+// impossible — the walk advances `pos += 8 + pair_size` (monotone, step ≥ 8)
+// and is ceiling-bounded by `pos + 12 ≤ size_offset`, so every push is at a
+// strictly-increasing offset. What this bound DOES ratchet: every walked pair
+// consumes ≥ 8 bytes of the block and the block ⊆ `data`, so a correct walk
+// yields ≤ `data.len() / 8` ids. A wrong-small-advance regression (e.g.
+// advancing by a constant < 8, or re-using `pair_data_start`) re-reads earlier
+// bytes, pushes more ids than the bound permits, and does NOT manifest as a
+// libFuzzer hang — this assert is the only fuzz-layer signal for that class.
 //
 // Invariant 3 (structural — v4 implies v2 or v3): if `v4_present` is true,
 // at least one of `v2_present` or `v3_present` must also be true. A v4 idsig
@@ -38,15 +48,20 @@ fuzz_target!(|data: &[u8]| {
     let mut state = droidsaw_apk::signing::SigningInfo::default();
     state.detect_signing_block(data);
 
-    // Invariant 2: no duplicate signing_block_ids.
-    let ids = &state.signing_block_ids;
-    let mut seen = std::collections::HashSet::new();
-    for &id in ids {
-        assert!(
-            seen.insert(id),
-            "detect_signing_block: duplicate signing_block_id {id:#010x}",
-        );
-    }
+    // Invariant 2: walk-advance length bound. Every walked pair consumes ≥ 8
+    // bytes of the block (`pos += 8 + pair_size`, `pair_size ≥ 0`) and the block
+    // is a sub-slice of `data`, so a correct walk pushes ≤ `data.len() / 8` ids.
+    // Duplicates are legal (first-wins, flagged as DUPLICATE_SIGNING_BLOCK_ID);
+    // this bound trips a wrong-small-advance re-read regression that would not
+    // hang. `data.len() / 8` is the sound floor; the tighter
+    // `size_offset / 8 ≤ data.len() / 8` is not exposed in detection state.
+    assert!(
+        state.signing_block_ids.len() <= data.len() / 8,
+        "detect_signing_block: {} signing_block_ids exceeds the data.len()/8 = {} \
+         walk-advance bound — wrong-small-advance re-read regression",
+        state.signing_block_ids.len(),
+        data.len() / 8,
+    );
 
     // Invariant 3: v4_present → v2_present || v3_present.
     if state.v4_present {

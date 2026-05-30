@@ -1337,6 +1337,128 @@ impl SigningInfo {
             }
         }
 
+        // Distinct certificate SHA-256s observed per signing scheme, in
+        // first-seen order across the flattened signer set. The APK Signing
+        // Block is an ID→value store; AOSP/apksigner act on the FIRST
+        // occurrence of a scheme's block, while dict-backed analysis tools
+        // that overwrite on a duplicate key keep the LAST (e.g. androguard
+        // <=4.1.1; corrected in 4.1.2). Two v2 (or two v3) blocks carrying
+        // different certs make the two ecosystems attribute the APK to
+        // different signing keys — the cert-attribution divergence the
+        // duplicate-ID and ambiguity findings below report on.
+        //
+        // Ordering note: `self.signers` is extended in pair-walk (block
+        // offset) order, and the closure below preserves first-seen order, so
+        // the first distinct cert is the first-occurrence cert — the one
+        // apksigner/AOSP first-match block selection acts on. A future change
+        // that sorts/dedups `self.signers`, or parses a later scheme before an
+        // earlier one, would silently invert which cert is reported as the
+        // first-occurrence one; keep the walk order stable.
+        let distinct_scheme_certs = |scheme: SigningScheme| -> Vec<String> {
+            let mut seen: Vec<String> = Vec::new();
+            for signer in &self.signers {
+                if signer.scheme != scheme {
+                    continue;
+                }
+                if let Some(fp) = signer.cert_sha256.as_ref()
+                    && !seen.iter().any(|s| s == fp)
+                {
+                    seen.push(fp.clone());
+                }
+            }
+            seen
+        };
+        let v2_certs = distinct_scheme_certs(SigningScheme::V2);
+        let v3_certs = distinct_scheme_certs(SigningScheme::V3);
+
+        // DUPLICATE_SIGNING_BLOCK_ID — any block ID that appears more than
+        // once in the in-order, no-dedup `signing_block_ids` vec. AOSP reads
+        // the first occurrence; appending a second block under the same ID is
+        // an interpretation-conflict primitive (CWE-436): tools that index the
+        // store by ID disagree on which occurrence wins.
+        let mut id_counts: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        for &block_id in &self.signing_block_ids {
+            let count = id_counts.entry(block_id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        for (&block_id, &count) in &id_counts {
+            if count <= 1 {
+                continue;
+            }
+            // For repeated v2/v3 blocks, note whether the duplicated blocks
+            // carry more than one distinct cert (the security-relevant case:
+            // a second block under the same ID smuggling a different key).
+            let cert_note = match block_id {
+                0x7109871a if v2_certs.len() > 1 => " — duplicated v2 blocks carry different certificate SHA-256s (see CERT_ATTRIBUTION_AMBIGUOUS)",
+                0xf05368c0 if v3_certs.len() > 1 => " — duplicated v3 blocks carry different certificate SHA-256s (see CERT_ATTRIBUTION_AMBIGUOUS)",
+                0x7109871a | 0xf05368c0 => " — duplicated blocks carry the same certificate SHA-256",
+                _ => "",
+            };
+            findings.push(
+                Finding::new(
+                    "DUPLICATE_SIGNING_BLOCK_ID",
+                    droidsaw_common::Layer::Apk,
+                    Severity::High,
+                    format!(
+                        "APK Signing Block ID 0x{block_id:08x} appears {count} times. The block \
+                         is an ID→value store; AOSP/apksigner act on the first occurrence while \
+                         dict-backed tools keep the last — an interpretation conflict{cert_note}"
+                    ),
+                )
+                .with_cwe(436),
+            );
+        }
+
+        // CERT_ATTRIBUTION_AMBIGUOUS — a scheme's block ID appears more than
+        // once AND the duplicated v2 (or v3) blocks carry DIFFERENT certificate
+        // SHA-256s. The duplicated-ID predicate is load-bearing: a single,
+        // legitimate AOSP v2/v3 block legally carries a multi-signer set (each
+        // signer its own cert), and that benign co-signed shape is read
+        // IDENTICALLY by apksigner and by last-wins tools — there is no
+        // interpretation conflict. The divergence only exists when two blocks
+        // share an ID and the first-match (apksigner/AOSP) selection lands on a
+        // different block than a last-wins consumer.
+        let scheme_dup = |id: u32| id_counts.get(&id).is_some_and(|&c| c > 1);
+        for (scheme_label, scheme_id, certs) in
+            [("v2", 0x7109871au32, &v2_certs), ("v3", 0xf05368c0u32, &v3_certs)]
+        {
+            if !scheme_dup(scheme_id) || certs.len() < 2 {
+                continue;
+            }
+            // First-occurrence cert vs the divergent remainder. `certs` is in
+            // pair-walk (offset) order, so `certs.first()` is the cert in the
+            // first-occurring block — the one apksigner/AOSP first-match block
+            // selection acts on (for v3, see the SDK-windowed caveat below).
+            let first_wins = certs.first().map(String::as_str).unwrap_or("");
+            let divergent: Vec<&str> = certs
+                .iter()
+                .skip(1)
+                .map(|s| s.get(..16).unwrap_or(s.as_str()))
+                .collect();
+            findings.push(
+                Finding::new(
+                    "CERT_ATTRIBUTION_AMBIGUOUS",
+                    droidsaw_common::Layer::Apk,
+                    Severity::High,
+                    format!(
+                        "{count} distinct {scheme_label} signing certificates present across \
+                         duplicated 0x{scheme_id:08x} blocks. First-occurrence cert {first}; \
+                         divergent cert(s) {rest}. apksigner/AOSP (the install-time identity) act \
+                         on the first matching block ID; last-wins consumers — any dict-backed \
+                         parser that overwrites on a duplicate key, e.g. androguard <=4.1.1 (fixed \
+                         in 4.1.2) — attribute the APK to a different cert (cert-identity spoofing \
+                         against the analysis pipeline). v3 block selection is \
+                         SDK-windowed (min/max-SDK lineage), so the first-matching block is the \
+                         general/v2 case; for v3 the selected block can be SDK-dependent",
+                        count = certs.len(),
+                        first = first_wins.get(..16).unwrap_or(first_wins),
+                        rest = divergent.join(", "),
+                    ),
+                )
+                .with_cwe(436),
+            );
+        }
+
         // v1 vs v2/v3 cert cross-check
         if let Some(v1_cert) = &self.v1_cert {
             for signer in &self.signers {
