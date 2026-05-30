@@ -1,0 +1,27 @@
+shape divergence (both-Ok, string_count mismatch): oracle reports
+string_count=26; production reports string_count=0.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_axml --sanitizer=none \
+    fuzz/crashes/parser_differential_axml/34664980623a9d41
+
+Shape before fix:
+  production: AxmlParseShape { string_count: 0, element_count: 1,
+    attribute_count_total: 1, root_element_name: Some("") }
+  oracle:     AxmlParseShape { string_count: 26, element_count: 1,
+    attribute_count_total: 1, root_element_name: Some("") }
+
+Root cause: the input contains six STRING_POOL chunks. The second-to-last
+pool (offset 390) has 28 strings; the last pool (offset 503) has chunk_size=9
+which is < 28 bytes (the ResStringPool_header minimum). Production's
+decode_string_pool at binary_xml.rs:1206-1207 returns Ok((Vec::new(), false))
+for data.len() < 28, and binary_xml.rs:614 does `strings = pool` — replacing
+the running strings vec with the empty result. The oracle's existing
+chunk_size < 28 branch did `continue` without clearing strings_decoded,
+preserving the 28-entry pool from offset 390. The fix adds
+`strings_decoded.clear(); string_count = 0;` before the `continue` to mirror
+production's replace semantics.
+
+Fix: binary_xml_oracle.rs — clear strings_decoded in the chunk_size < 28
+branch of the RES_STRING_POOL_TYPE arm. Oracle-only change; production
+binary_xml.rs is unmodified.

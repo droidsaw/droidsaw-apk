@@ -275,12 +275,22 @@ pub fn naive_parse_axml(data: &[u8]) -> Result<AxmlParseShape, AxmlOracleError> 
 
         match chunk_type {
             RES_STRING_POOL_TYPE => {
-                // Production's decode_string_pool at binary_xml.rs:1005-1007
+                // Production's decode_string_pool at binary_xml.rs:1006-1007
                 // returns `Ok((Vec::new(), false))` when the chunk-slice is
-                // shorter than the 28-byte ResStringPool_header. Oracle
-                // mirrors: leave strings_decoded empty + advance cursor
-                // past the chunk. Discovered via 76d113bc 9th-iter triage.
+                // shorter than the 28-byte ResStringPool_header, and
+                // binary_xml.rs:614 replaces `strings` with that empty vec.
+                // The oracle must mirror BOTH halves: clear strings_decoded
+                // (reset to empty) AND advance cursor past the chunk.
+                // Without the clear, a prior pool's strings persist when a
+                // later pool returns empty — diverging from production's
+                // replace semantics. (Discovered via differential fuzz:
+                // crash-34664980623a9d419d0aecce09187f38408a8a07 has a
+                // 9-byte STRING_POOL after a 28-entry pool; production
+                // replaces with Vec::new() → string_count=0; oracle kept
+                // 28 → divergence.)
                 if chunk_size < 28 {
+                    strings_decoded.clear();
+                    string_count = 0;
                     let next = (cursor as u64).checked_add(chunk_size as u64).ok_or(
                         AxmlOracleError::ArithmeticOverflow {
                             context: "next_cursor_pool_undersized",
@@ -909,6 +919,136 @@ mod tests {
                 eprintln!("shape = {shape:#?}");
             }
             Err(e) => eprintln!("ERR: {e:?}"),
+        }
+    }
+
+    /// Build a minimal AXML that contains two STRING_POOL chunks where the
+    /// second has chunk_size < 28. Production calls `strings = Vec::new()`
+    /// on the second pool (decode_string_pool returns empty); the oracle must
+    /// clear strings_decoded to match.
+    ///
+    /// Layout:
+    ///   file header (8 bytes)
+    ///   STRING_POOL_A: 28-byte header + 1-string data  → 1 string "x"
+    ///   STRING_POOL_B: chunk_size = 9 (< 28, too small)  → empties the pool
+    ///   START_ELEMENT + END_ELEMENT
+    ///
+    /// Expected: string_count = 0 (pool B wipes pool A).
+    fn axml_two_pools_second_undersized() -> Vec<u8> {
+        // Pool A: 1 UTF-16 string "x".
+        let x_data = b"\x01\x00\x78\x00\x00\x00"; // len=1, 'x', NUL
+        let pool_a_hdr_size: u32 = 28;
+        let pool_a_offset_table_size: u32 = 4; // 1 entry × 4 bytes
+        let strings_start_a: u32 = pool_a_hdr_size + pool_a_offset_table_size;
+        let pool_a_size: u32 = strings_start_a + x_data.len() as u32;
+        let mut pool_a: Vec<u8> = Vec::new();
+        pool_a.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes()); // 0x0001
+        pool_a.extend_from_slice(&(pool_a_hdr_size as u16).to_le_bytes()); // hdr_size
+        pool_a.extend_from_slice(&pool_a_size.to_le_bytes()); // chunk_size
+        pool_a.extend_from_slice(&1u32.to_le_bytes()); // string_count
+        pool_a.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        pool_a.extend_from_slice(&0u32.to_le_bytes()); // flags (UTF-16)
+        pool_a.extend_from_slice(&strings_start_a.to_le_bytes()); // strings_start
+        pool_a.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+        pool_a.extend_from_slice(&0u32.to_le_bytes()); // offset[0] = 0
+        pool_a.extend_from_slice(x_data);
+
+        // Pool B: chunk_size = 9 (8-byte chunk header + 1 padding byte), too
+        // small for a ResStringPool_header (which is 28 bytes). Production's
+        // decode_string_pool at binary_xml.rs:1206-1207 returns Vec::new()
+        // for data.len() < 28; production then does `strings = pool` which
+        // resets to empty. Oracle must mirror by clearing strings_decoded.
+        let pool_b_size: u32 = 9;
+        let mut pool_b: Vec<u8> = Vec::new();
+        pool_b.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        pool_b.extend_from_slice(&8u16.to_le_bytes()); // hdr_size = 8
+        pool_b.extend_from_slice(&pool_b_size.to_le_bytes()); // chunk_size = 9
+        pool_b.push(0u8); // 1 padding byte to reach declared size
+
+        // START_ELEMENT (header_size=16, canonical) + END_ELEMENT.
+        let se_chunk_size: u32 = 36; // 8-byte node header + 28-byte attrExt
+        let mut se: Vec<u8> = Vec::new();
+        se.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+        se.extend_from_slice(&16u16.to_le_bytes()); // hdr_size
+        se.extend_from_slice(&se_chunk_size.to_le_bytes());
+        se.extend_from_slice(&1u32.to_le_bytes()); // line
+        se.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // comment
+        // attrExt: ns_idx, name_idx, attributeStart, attributeSize, attributeCount,
+        //          idIndex, classIndex, styleIndex (all zero)
+        se.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // ns_idx
+        se.extend_from_slice(&0u32.to_le_bytes()); // name_idx
+        se.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+        se.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+        se.extend_from_slice(&0u16.to_le_bytes()); // attributeCount
+        se.extend_from_slice(&0u16.to_le_bytes()); // idIndex
+        se.extend_from_slice(&0u16.to_le_bytes()); // classIndex
+        se.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
+
+        let ee_chunk_size: u32 = 24;
+        let mut ee: Vec<u8> = Vec::new();
+        ee.extend_from_slice(&RES_XML_END_ELEMENT_TYPE.to_le_bytes());
+        ee.extend_from_slice(&16u16.to_le_bytes());
+        ee.extend_from_slice(&ee_chunk_size.to_le_bytes());
+        ee.extend_from_slice(&1u32.to_le_bytes()); // line
+        ee.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // comment
+        ee.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // ns_idx
+        ee.extend_from_slice(&0u32.to_le_bytes()); // name_idx
+
+        let total = 8u32 + pool_a.len() as u32 + pool_b.len() as u32
+            + se_chunk_size + ee_chunk_size;
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+        out.extend_from_slice(&XML_FILE_HEADER_SIZE.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&pool_a);
+        out.extend_from_slice(&pool_b);
+        out.extend_from_slice(&se);
+        out.extend_from_slice(&ee);
+        out
+    }
+
+    /// An undersized second STRING_POOL (chunk_size < 28) must cause the
+    /// oracle to clear strings_decoded, matching production's
+    /// `strings = Vec::new()` replace semantics (binary_xml.rs:1206-1207 +
+    /// binary_xml.rs:614).
+    #[test]
+    fn undersized_second_pool_clears_string_count() {
+        let data = axml_two_pools_second_undersized();
+        let shape = naive_parse_axml(&data).expect("oracle should parse");
+        assert_eq!(
+            shape.string_count, 0,
+            "second pool chunk_size<28 must wipe prior pool (got string_count={})",
+            shape.string_count
+        );
+    }
+
+    /// Production and oracle must agree on the crash input where a small
+    /// final STRING_POOL caused production string_count=0 vs oracle
+    /// string_count=26 divergence.
+    #[test]
+    fn production_oracle_agree_on_undersized_pool_crash() {
+        let data = std::fs::read(format!(
+            "{}/fuzz/crashes/parser_differential_axml/34664980623a9d41",
+            env!("CARGO_MANIFEST_DIR"),
+        ));
+        let data = match data {
+            Ok(d) => d,
+            Err(_) => return, // crash seed not present locally; skip
+        };
+        // Fuzz harness uses BinaryXml::decode (strict mode); mirror exactly.
+        let prod = crate::binary_xml::BinaryXml::decode(&data);
+        let oracle_shape = naive_parse_axml(&data);
+        match (&prod, &oracle_shape) {
+            (Ok(prod_xml), Ok(oracle)) => {
+                let prod_shape = prod_xml.to_shape();
+                assert_eq!(
+                    prod_shape, *oracle,
+                    "production and oracle must agree on crash repro\n\
+                     production: {prod_shape:#?}\n\
+                     oracle:     {oracle:#?}"
+                );
+            }
+            _ => {} // both-err or prod-err: fine
         }
     }
 }
