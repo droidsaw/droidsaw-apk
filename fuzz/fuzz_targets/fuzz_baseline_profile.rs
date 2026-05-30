@@ -22,7 +22,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let parsed = droidsaw_apk::baseline_profile::parse(data);
 
-    if let Ok(bp) = parsed {
+    if let Ok((bp, _lossy_version)) = parsed {
         // Invariant 1: dual-magic constraint.
         assert!(
             &bp.magic == b"pro\0" || &bp.magic == b"prm\0",
