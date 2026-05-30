@@ -67,14 +67,18 @@ fuzz_target!(|data: &[u8]| {
 
     // Invariant 5: x_android_apk_signed, when present, is a verbatim
     // substring of the input (parser does not synthesize).
+    //
+    // Both the length bound and the containment check only hold for valid
+    // UTF-8 input. For non-UTF-8 input the parser operates on the
+    // `from_utf8_lossy` decode, which substitutes each invalid byte with a
+    // 3-byte U+FFFD — so the captured value can legitimately be longer than
+    // the raw bytes and is not a verbatim byte-substring of the input.
     if let Some(adv) = sf.x_android_apk_signed.as_deref() {
-        assert!(
-            adv.len() <= data.len(),
-            "x_android_apk_signed value longer than input"
-        );
-        // Lossy-UTF-8 inputs may shift bytes vs the parser's String view,
-        // so only assert containment when the input is valid UTF-8.
         if let Ok(text) = std::str::from_utf8(data) {
+            assert!(
+                adv.len() <= data.len(),
+                "x_android_apk_signed value longer than input"
+            );
             assert!(
                 text.contains(adv),
                 "x_android_apk_signed value not a substring of UTF-8 input"
