@@ -1,0 +1,29 @@
+shape divergence (both-Ok, entry_count mismatch): oracle overcounts entries
+from a RES_TABLE_TYPE chunk whose flags byte has reserved bits set.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_arsc --sanitizer=none \
+    fuzz/crashes/parser_differential_arsc/58a644eb841fab2f
+
+Shape before fix:
+  production: ArscParseShape { entry_count: 0, package_count: 0,
+    type_id_count: 0, first_package_id: None }
+  oracle:     ArscParseShape { entry_count: N, ... } (non-zero due to
+    oracle walking a type chunk with flags=0xff without the reserved-bits
+    guard)
+
+Root cause (Bug B): the oracle's RES_TABLE_TYPE_TYPE arm did not read the
+flags byte at body+1. Production resources.rs:1057-1080 reads
+data[9] (= body+1 in the chunk-slice convention) and returns Ok(()) (skip)
+when any bit outside FLAG_SPARSE=0x01 | FLAG_OFFSET16=0x02 is set. The
+oracle walked the chunk unconditionally.
+
+Secondary fix (Bug A, same commit): the oracle also lacked the production
+guard at resources.rs:1261-1267 that skips entries whose key_idx falls
+outside the key-strings pool. The oracle now reads keyStrings_offset from
+the package header (byte 276), resolves the pool's string_count, and skips
+entries with key_idx >= key_strings_string_count.
+
+Fix: resources_oracle.rs — flags guard + key_idx range check in the
+RES_TABLE_TYPE_TYPE arm of walk_package_chunk. Oracle-only change;
+production resources.rs is unmodified.

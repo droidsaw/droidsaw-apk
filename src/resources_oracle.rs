@@ -133,6 +133,13 @@ const PACKAGE_HEADER_MIN: u16 = 288; // chunk_header(8) + id(4) + name(256) + ty
 // Production entry-flags bit 0x0001 = FLAG_COMPLEX (bag entry).
 const ENTRY_FLAG_COMPLEX: u16 = 0x0001;
 
+// ResTable_type.flags (byte 9 of the type-chunk body after the 8-byte chunk header,
+// i.e. chunk byte index 9). Mirrors production resources.rs FLAG_SPARSE / FLAG_OFFSET16 /
+// FLAGS_KNOWN_MASK (resources.rs:54-64).
+const FLAG_SPARSE: u8 = 0x01;
+const FLAG_OFFSET16: u8 = 0x02;
+const FLAGS_KNOWN_MASK: u8 = FLAG_SPARSE | FLAG_OFFSET16;
+
 // ─── Bounds-checked byte readers ──────────────────────────────────────────
 
 fn read_le_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -297,8 +304,11 @@ fn walk_package_chunk(
     // RES_TABLE_PACKAGE header layout (post 8-byte chunk header):
     //   u32 id (low byte is package_id; 0 = framework, 0x7F = app)
     //   u8[256] name (UTF-16 zero-terminated package name)
+    //   u32 typeStrings  (at pkg offset 268)
+    //   u32 lastPublicType
+    //   u32 keyStrings   (at pkg offset 276)
     //   ...
-    // Read just the package_id.
+    // Read the package_id.
     let body = chunk_start.checked_add(8).ok_or(
         ArscOracleError::ArithmeticOverflow { context: "pkg_body" },
     )?;
@@ -316,6 +326,32 @@ fn walk_package_chunk(
     // differential fuzz: eager push surfaced as a shape divergence on
     // a chunk-shaped-but-entryless package.)
     let entry_count_before = *entry_count;
+
+    // Read keyStrings_offset from the package header. The keyStrings pool
+    // header lives at chunk_start + key_strings_offset, with its
+    // string_count u32 at pool_header + 8. Used below to mirror the
+    // production skip when key_idx >= key_strings.len()
+    // (resources.rs:1261-1267: empty key_name → continue).
+    let key_strings_string_count: u32 = {
+        let ks_off_pos = chunk_start.checked_add(276).ok_or(
+            ArscOracleError::ArithmeticOverflow { context: "ks_off_pos" },
+        )?;
+        if let Some(ks_off) = read_le_u32(data, ks_off_pos) {
+            let ks_off = ks_off as usize;
+            if ks_off > 0 {
+                let ks_sc_pos = chunk_start.checked_add(ks_off).and_then(|p| p.checked_add(8));
+                if let Some(pos) = ks_sc_pos {
+                    read_le_u32(data, pos).unwrap_or(0)
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
 
     // Walk inner chunks (string pools + type-spec + type chunks).
     // The package header is non-trivial size; skip to the declared header_size
@@ -380,8 +416,8 @@ fn walk_package_chunk(
             }
             RES_TABLE_TYPE_TYPE => {
                 // Type chunk body layout (post 8-byte chunk header):
-                //   u8 id, u8 flags, u16 reserved, u32 entry_count, u32 entries_start
-                //   ResTable_config (lots of bytes; skip), then entry offsets +
+                //   u8 id (byte 8), u8 flags (byte 9), u16 reserved, u32 entry_count,
+                //   u32 entries_start, ResTable_config, then entry offsets +
                 //   ResTable_entry/map records.
                 let body = cursor.checked_add(8).ok_or(
                     ArscOracleError::ArithmeticOverflow { context: "type_body" },
@@ -391,6 +427,28 @@ fn walk_package_chunk(
                     .ok_or(ArscOracleError::PackageChunkMalformed {
                         detail: "type_id byte OOB",
                     })?;
+
+                // Mirror production resources.rs:1057-1080: read the flags
+                // byte at body+1 and skip the type chunk if any reserved bits
+                // (outside FLAG_SPARSE=0x01 | FLAG_OFFSET16=0x02) are set.
+                let flags_byte = *data
+                    .get(body.checked_add(1).ok_or(
+                        ArscOracleError::ArithmeticOverflow { context: "type_flags_off" },
+                    )?)
+                    .ok_or(ArscOracleError::PackageChunkMalformed {
+                        detail: "type flags byte OOB",
+                    })?;
+                if flags_byte & !FLAGS_KNOWN_MASK != 0 {
+                    // Reserved flag bits set — production skips this type chunk.
+                    let next = (cursor as u64).checked_add(ch_size as u64).ok_or(
+                        ArscOracleError::ArithmeticOverflow { context: "inner_next" },
+                    )?;
+                    cursor = next as usize;
+                    continue;
+                }
+                let is_sparse = flags_byte & FLAG_SPARSE != 0;
+                let is_offset16 = flags_byte & FLAG_OFFSET16 != 0;
+
                 if type_id_byte != 0 {
                     type_ids.push(type_id_byte);
                 }
@@ -406,7 +464,7 @@ fn walk_package_chunk(
                 // Each RES_TABLE_TYPE chunk declares an entry array. Production
                 // produces one entry per non-NoEntry offset in the array, so the
                 // declared `entry_count` is an upper bound. The naive oracle
-                // approximates by also counting only non-zero offsets.
+                // mirrors by counting only non-absent offsets with valid entries.
                 let entries_start_rel = read_le_u32(
                     data,
                     body.checked_add(8).ok_or(ArscOracleError::ArithmeticOverflow {
@@ -416,20 +474,19 @@ fn walk_package_chunk(
                 .ok_or(ArscOracleError::PackageChunkMalformed {
                     detail: "type entries_start OOB",
                 })?;
+                let type_hdr_size = read_le_u16(
+                    data,
+                    cursor.checked_add(2).ok_or(
+                        ArscOracleError::ArithmeticOverflow {
+                            context: "type_hdr_size_off",
+                        },
+                    )?,
+                )
+                .ok_or(ArscOracleError::PackageChunkMalformed {
+                    detail: "type hdr size OOB",
+                })? as usize;
                 let offset_table_start = cursor
-                    .checked_add(
-                        read_le_u16(
-                            data,
-                            cursor.checked_add(2).ok_or(
-                                ArscOracleError::ArithmeticOverflow {
-                                    context: "type_hdr_size_off",
-                                },
-                            )?,
-                        )
-                        .ok_or(ArscOracleError::PackageChunkMalformed {
-                            detail: "type hdr size OOB",
-                        })? as usize,
-                    )
+                    .checked_add(type_hdr_size)
                     .ok_or(ArscOracleError::ArithmeticOverflow {
                         context: "offset_table_start",
                     })?;
@@ -438,40 +495,115 @@ fn walk_package_chunk(
                     .ok_or(ArscOracleError::ArithmeticOverflow {
                         context: "entries_data_start",
                     })?;
-                // Walk the offset table; for each non-NoEntry (0xffffffff),
-                // bump entry_count.
+
+                // Walk the offset table dispatching on flags, mirroring
+                // production resources.rs:1175-1233.
+                //
+                // FLAG_SPARSE: stride=4 per (idx:u16, offset_div_4:u16) pair,
+                //              no sentinel; offset = pair.offset_div_4 * 4.
+                // FLAG_OFFSET16 (dense): stride=2, sentinel=0xFFFF,
+                //              offset = off16 * 4.
+                // Neither (dense u32): stride=4, sentinel=0xFFFFFFFF,
+                //              offset = off32.
                 let max_entries = core::cmp::min(ec as usize, 65536); // cap defensively
                 for i in 0..max_entries {
-                    let off_pos = offset_table_start
-                        .checked_add((i.checked_mul(4)).ok_or(
-                            ArscOracleError::ArithmeticOverflow {
-                                context: "ent_off_pos",
-                            },
-                        )?)
-                        .ok_or(ArscOracleError::ArithmeticOverflow {
-                            context: "ent_off_pos_add",
-                        })?;
-                    if off_pos.checked_add(4).is_none_or(|e| e > cend as usize) {
-                        break;
-                    }
-                    let off = match read_le_u32(data, off_pos) {
-                        Some(v) => v,
-                        None => break,
+                    let entry_offset: usize = if is_sparse {
+                        // Sparse pair at offset_table_start + i*4.
+                        let off_pos = offset_table_start
+                            .checked_add(i.checked_mul(4).ok_or(
+                                ArscOracleError::ArithmeticOverflow { context: "sparse_off_pos" },
+                            )?)
+                            .ok_or(ArscOracleError::ArithmeticOverflow {
+                                context: "sparse_off_pos_add",
+                            })?;
+                        if off_pos.checked_add(4).is_none_or(|e| e > cend as usize) {
+                            break;
+                        }
+                        let off_div4 = match read_le_u16(
+                            data,
+                            off_pos.checked_add(2).ok_or(
+                                ArscOracleError::ArithmeticOverflow {
+                                    context: "sparse_off_div4",
+                                },
+                            )?,
+                        ) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        usize::from(off_div4).checked_mul(4).ok_or(
+                            ArscOracleError::ArithmeticOverflow { context: "sparse_byte_off" },
+                        )?
+                    } else if is_offset16 {
+                        // Dense u16 at offset_table_start + i*2.
+                        let off_pos = offset_table_start
+                            .checked_add(i.checked_mul(2).ok_or(
+                                ArscOracleError::ArithmeticOverflow {
+                                    context: "off16_off_pos",
+                                },
+                            )?)
+                            .ok_or(ArscOracleError::ArithmeticOverflow {
+                                context: "off16_off_pos_add",
+                            })?;
+                        if off_pos.checked_add(2).is_none_or(|e| e > cend as usize) {
+                            break;
+                        }
+                        let off16 = match read_le_u16(data, off_pos) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        if off16 == 0xFFFF {
+                            continue; // NoEntry sentinel for dense u16
+                        }
+                        usize::from(off16).checked_mul(4).ok_or(
+                            ArscOracleError::ArithmeticOverflow { context: "off16_byte_off" },
+                        )?
+                    } else {
+                        // Dense u32 at offset_table_start + i*4.
+                        let off_pos = offset_table_start
+                            .checked_add(i.checked_mul(4).ok_or(
+                                ArscOracleError::ArithmeticOverflow { context: "off32_off_pos" },
+                            )?)
+                            .ok_or(ArscOracleError::ArithmeticOverflow {
+                                context: "off32_off_pos_add",
+                            })?;
+                        if off_pos.checked_add(4).is_none_or(|e| e > cend as usize) {
+                            break;
+                        }
+                        let off32 = match read_le_u32(data, off_pos) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        if off32 == 0xffff_ffff {
+                            continue; // NoEntry sentinel for dense u32
+                        }
+                        off32 as usize
                     };
-                    if off == 0xffff_ffff {
-                        continue; // NoEntry sentinel
-                    }
-                    // Validate that the entry header fits past entries_data_start + off.
+
+                    // Validate that the 8-byte entry header fits.
                     let entry_hdr_off = entries_data_start
-                        .checked_add(off as usize)
+                        .checked_add(entry_offset)
                         .ok_or(ArscOracleError::ArithmeticOverflow {
                             context: "entry_hdr_off",
                         })?;
                     if entry_hdr_off.checked_add(8).is_none_or(|e| e > cend as usize) {
                         continue; // out of bounds — production rejects, oracle skips
                     }
-                    // Each valid offset corresponds to one entry in production's
-                    // BTreeMap<ResourceId>. Mirror.
+
+                    // Mirror production resources.rs:1257-1267: read key_idx
+                    // (u32 at entry header +4) and skip if it falls outside the
+                    // key-strings pool — production resolves key_idx via
+                    // key_strings.get(key_idx) and skips when the result is an
+                    // empty string (out-of-bounds or zero-length).
+                    if let Some(key_idx) = read_le_u32(data, entry_hdr_off.saturating_add(4)) {
+                        if key_idx >= key_strings_string_count {
+                            continue;
+                        }
+                    } else {
+                        continue; // can't read key_idx — entry malformed
+                    }
+
+                    // Each valid, key-named offset corresponds to one entry in
+                    // production's BTreeMap<ResourceId>. Mirror.
                     *entry_count = entry_count.saturating_add(1);
                 }
             }
@@ -599,5 +731,160 @@ mod tests {
         data[4..8].copy_from_slice(&huge.to_le_bytes());
         let result = naive_parse_arsc(&data);
         assert!(result.is_ok(), "oracle must be lenient, got {result:?}");
+    }
+
+    /// Build a minimal ARSC that contains a RES_TABLE_TYPE chunk with the
+    /// given flags byte. The type chunk has 1 entry slot. When `flags` has
+    /// reserved bits set, production skips the chunk → entry_count = 0.
+    fn arsc_with_type_flags(flags: u8) -> Vec<u8> {
+        // Package header: 288 bytes (canonical ARSC minimum).
+        // keyStrings pool sits right after the package header; production
+        // reads key_strings_offset at package byte 276. We embed a
+        // minimal 1-string keyStrings pool immediately after pkg header.
+        let pkg_hdr_size: u16 = 288;
+
+        // keyStrings pool: 28-byte header + 4-byte offset table + 4-byte entry.
+        let ks_pool_hdr_size: u32 = 28;
+        let ks_string_offset: u32 = ks_pool_hdr_size + 4; // strings_start = 32
+        let ks_string_data = b"\x04\x04KEY\x00"; // UTF-8: charLen=4, byteLen=4, "KEY\0"
+        let ks_pool_size: u32 = ks_string_offset + ks_string_data.len() as u32;
+        let mut ks_pool: Vec<u8> = Vec::new();
+        ks_pool.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes()); // type
+        ks_pool.extend_from_slice(&(ks_pool_hdr_size as u16).to_le_bytes()); // hdr_size
+        ks_pool.extend_from_slice(&ks_pool_size.to_le_bytes()); // chunk_size
+        ks_pool.extend_from_slice(&1u32.to_le_bytes()); // string_count = 1
+        ks_pool.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        ks_pool.extend_from_slice(&(1u32 << 8).to_le_bytes()); // flags = UTF8
+        ks_pool.extend_from_slice(&ks_string_offset.to_le_bytes()); // strings_start
+        ks_pool.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+        ks_pool.extend_from_slice(&0u32.to_le_bytes()); // offset[0] = 0
+        ks_pool.extend_from_slice(ks_string_data); // "KEY"
+
+        // RES_TABLE_TYPE chunk: minimal header (type_hdr_size = 52, canonical).
+        // Layout: 8-byte chunk header + u8 type_id + u8 flags + u16 reserved +
+        //         u32 entry_count + u32 entries_start + ResTable_config (28 bytes).
+        //
+        // The offset table (1 × 4 bytes) immediately follows the header at
+        // byte `type_hdr_size`. Entry data starts at `entries_start =
+        // type_hdr_size + entry_count * 4 = 52 + 4 = 56`.
+        let type_hdr_size: u16 = 52; // 8 + 1 + 1 + 2 + 4 + 4 + 28 + 4 (padding)
+        let entry_count_tc: u32 = 1;
+        let offset_table_size: u32 = entry_count_tc * 4; // 4 bytes for dense u32 stride
+        let entries_start: u32 = u32::from(type_hdr_size) + offset_table_size; // = 56
+        let entry_data_size: u32 = 8; // size(2) + flags(2) + key_idx(4)
+        let type_chunk_size: u32 = entries_start + entry_data_size; // = 64
+        let mut tc: Vec<u8> = Vec::new();
+        tc.extend_from_slice(&RES_TABLE_TYPE_TYPE.to_le_bytes()); // chunk type
+        tc.extend_from_slice(&type_hdr_size.to_le_bytes()); // header_size
+        tc.extend_from_slice(&type_chunk_size.to_le_bytes()); // chunk_size
+        tc.push(0x01u8); // type_id = 1
+        tc.push(flags); // flags byte — tested value
+        tc.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        tc.extend_from_slice(&entry_count_tc.to_le_bytes()); // entry_count = 1
+        tc.extend_from_slice(&entries_start.to_le_bytes()); // entries_start = 56
+        tc.extend_from_slice(&[0u8; 28]); // ResTable_config (28 bytes, all zeros)
+        // padding to reach type_hdr_size (52 - 8 - 1 - 1 - 2 - 4 - 4 - 28 = 4 bytes)
+        tc.extend_from_slice(&[0u8; 4]);
+        // offset table (1 entry × 4 bytes): entry 0 at byte offset 0 from entries_start.
+        tc.extend_from_slice(&0u32.to_le_bytes());
+        // entry at entries_start + 0: size(2) + flags(2) + key_idx(4)
+        tc.extend_from_slice(&8u16.to_le_bytes()); // size
+        tc.extend_from_slice(&0u16.to_le_bytes()); // entry flags
+        tc.extend_from_slice(&0u32.to_le_bytes()); // key_idx = 0 (in-range)
+
+        // Package chunk body: pkg header fields up to the key_strings_offset.
+        // Package offset 8 = id (u32), offset 12 = name (256 bytes),
+        // offset 268 = typeStrings_offset (u32), offset 272 = lastPublicType,
+        // offset 276 = keyStrings_offset (u32), then more fields.
+        // ks_pool starts immediately after the pkg header, so
+        // keyStrings_offset = pkg_hdr_size (relative to chunk start).
+        let mut pkg_body: Vec<u8> = Vec::new();
+        pkg_body.extend_from_slice(&0x7fu32.to_le_bytes()); // id
+        pkg_body.extend_from_slice(&[0u8; 256]); // name
+        // typeStrings offset (4) at pkg body +260 = pkg offset 268: point to after pkg hdr.
+        // We don't have a typeStrings pool; set to 0 (production handles 0 offset gracefully).
+        pkg_body.extend_from_slice(&0u32.to_le_bytes()); // typeStrings_offset = 0
+        pkg_body.extend_from_slice(&0u32.to_le_bytes()); // lastPublicType
+        // keyStrings_offset at pkg body +268 = pkg offset 276: ks_pool starts at pkg_hdr_size.
+        pkg_body.extend_from_slice(&u32::from(pkg_hdr_size).to_le_bytes()); // keyStrings_offset
+        pkg_body.extend_from_slice(&0u32.to_le_bytes()); // lastPublicKey
+        pkg_body.extend_from_slice(&0u32.to_le_bytes()); // typeIdOffset
+
+        let pkg_inner_size = ks_pool.len() as u32 + type_chunk_size;
+        let pkg_chunk_size: u32 = u32::from(pkg_hdr_size) + pkg_inner_size;
+        let mut pkg: Vec<u8> = Vec::new();
+        pkg.extend_from_slice(&RES_TABLE_PACKAGE_TYPE.to_le_bytes()); // chunk type
+        pkg.extend_from_slice(&pkg_hdr_size.to_le_bytes()); // header_size
+        pkg.extend_from_slice(&pkg_chunk_size.to_le_bytes()); // chunk_size
+        pkg.extend_from_slice(&pkg_body);
+        pkg.extend_from_slice(&ks_pool);
+        pkg.extend_from_slice(&tc);
+
+        // Global string pool: empty (just header, 28 bytes).
+        let sp_hdr_size: u16 = 28;
+        let sp_chunk_size: u32 = u32::from(sp_hdr_size);
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        sp.extend_from_slice(&sp_hdr_size.to_le_bytes());
+        sp.extend_from_slice(&sp_chunk_size.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes()); // string_count
+        sp.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        sp.extend_from_slice(&0u32.to_le_bytes()); // flags
+        sp.extend_from_slice(&u32::from(sp_hdr_size).to_le_bytes()); // strings_start
+        sp.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+
+        let table_hdr_size: u16 = 12;
+        let total_size: u32 = u32::from(table_hdr_size) + sp_chunk_size + pkg_chunk_size;
+        let mut out = Vec::new();
+        out.extend_from_slice(&RES_TABLE_TYPE.to_le_bytes());
+        out.extend_from_slice(&table_hdr_size.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // packageCount
+        out.extend_from_slice(&sp);
+        out.extend_from_slice(&pkg);
+        out
+    }
+
+    /// A RES_TABLE_TYPE chunk with valid flags (0x00) must have its entry
+    /// counted by the oracle.
+    #[test]
+    fn type_chunk_valid_flags_counts_entry() {
+        let data = arsc_with_type_flags(0x00);
+        let shape = naive_parse_arsc(&data).expect("oracle should parse valid type chunk");
+        assert_eq!(shape.entry_count, 1, "expected 1 entry for flags=0x00");
+        assert_eq!(shape.type_id_count, 1);
+    }
+
+    /// A RES_TABLE_TYPE chunk with reserved flags set must be skipped by the
+    /// oracle, matching production's resources.rs:1057-1080 guard.
+    #[test]
+    fn type_chunk_reserved_flags_skipped() {
+        let data = arsc_with_type_flags(0xff);
+        let shape = naive_parse_arsc(&data).expect("oracle should parse (skip chunk) for reserved flags");
+        assert_eq!(shape.entry_count, 0, "reserved-flags type chunk must produce 0 entries");
+        assert_eq!(shape.type_id_count, 0, "reserved-flags type chunk must produce 0 type IDs");
+    }
+
+    /// Production and oracle must agree on the crash input whose flags=0xff
+    /// caused the original divergence.
+    #[test]
+    fn production_oracle_agree_on_reserved_flags_crash() {
+        let data = std::fs::read(format!(
+            "{}/fuzz/crashes/parser_differential_arsc/58a644eb841fab2f",
+            env!("CARGO_MANIFEST_DIR"),
+        ));
+        let data = match data {
+            Ok(d) => d,
+            Err(_) => return, // crash seed not present locally; skip
+        };
+        let oracle_shape = naive_parse_arsc(&data);
+        let prod = crate::resources::ResourceTable::parse(&data);
+        match (&prod, &oracle_shape) {
+            (Ok(prod_table), Ok(oracle)) => {
+                let prod_shape = prod_table.to_shape();
+                assert_eq!(prod_shape, *oracle, "shapes must agree on crash repro");
+            }
+            _ => {} // both-err or prod-err: fine for this repro
+        }
     }
 }
