@@ -126,22 +126,31 @@ impl super::Apk {
             };
 
             let mut buf = Vec::new();
-            if entry
+            let read_failed = entry
                 .by_ref()
                 .take(MAX_ENTRY_BYTES)
                 .read_to_end(&mut buf)
-                .is_err()
-            {
-                continue;
-            }
+                .is_err();
             // Charge the just-decompressed bytes against the archive-wide
             // budget. `QuotaExceeded` halts the walk; partial findings
             // accumulated above this entry survive into the emitted
             // `findings` Vec so the analyst still sees what was verified
             // / mismatched / orphan before the trip.
+            //
+            // The charge runs even on read Err: a corrupted/truncated
+            // deflate stream yields bytes up to the failure point, so `buf`
+            // holds however much was decompressed before the error. Bytes
+            // decompressed are bytes decompressed regardless of clean
+            // completion — charging them closes the malformed-entry budget
+            // bypass (N entries each decompressing up to MAX_ENTRY_BYTES,
+            // erroring, and skipping the charge). An IO error that never
+            // decompressed leaves `buf` empty, so the charge is a no-op.
             if budget.consume(buf.len() as u64).is_err() {
                 budget_exceeded = true;
                 break;
+            }
+            if read_failed {
+                continue;
             }
 
             let actual = match decl.digest_algo.as_str() {
@@ -652,6 +661,124 @@ mod tests {
         assert!(
             findings.iter().any(|f| f.id == "V1_MANIFEST_VERIFIED"),
             "exact-budget walk completes — verified Info fires"
+        );
+    }
+
+    /// Build a synthetic APK with `names` deflated data entries (each holding
+    /// `body`), then corrupt a byte ~60% into each data entry's deflate
+    /// stream so `read_to_end` yields a partial decompression buffer and then
+    /// returns Err. MANIFEST.MF declares every entry so the audit reaches the
+    /// per-entry read path (not the orphan path). Returns the APK path + the
+    /// MANIFEST.MF bytes for `shell_apk`.
+    ///
+    /// The local file headers are walked sequentially (not by scanning for the
+    /// `PK\x03\x04` signature) so a signature-shaped byte inside compressed
+    /// data can't be mistaken for a header. `ZipWriter` over a seekable `File`
+    /// fills the local-header compressed-size field (no trailing data
+    /// descriptor), so the next header sits at `data_start + csize`.
+    fn make_malformed_deflate_apk(
+        dir: &std::path::Path,
+        names: &[&str],
+        body: &[u8],
+    ) -> (std::path::PathBuf, Vec<u8>) {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let path = dir.join("malformed.apk");
+        let file = std::fs::File::create(&path).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        // The declared digest is over the pristine body; it is never reached
+        // because the corrupted-deflate read errors before the digest recompute.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body));
+        let mut mf = String::from("Manifest-Version: 1.0\r\n\r\n");
+        for n in names {
+            mf.push_str(&format!("Name: {n}\r\nSHA-256-Digest: {b64}\r\n\r\n"));
+        }
+        let mf_bytes = mf.into_bytes();
+        zip.start_file("META-INF/MANIFEST.MF", opts).expect("start MF");
+        std::io::Write::write_all(&mut zip, &mf_bytes).expect("write MF");
+        for n in names {
+            zip.start_file(*n, opts).expect("start entry");
+            std::io::Write::write_all(&mut zip, body).expect("write entry");
+        }
+        zip.finish().expect("finish");
+
+        let mut bytes = std::fs::read(&path).expect("read");
+        let mut pos = 0usize;
+        let mut corrupted = 0usize;
+        while pos + 30 <= bytes.len() && &bytes[pos..pos + 4] == b"PK\x03\x04" {
+            let namelen = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+            let extralen = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+            let csize = u32::from_le_bytes([
+                bytes[pos + 18],
+                bytes[pos + 19],
+                bytes[pos + 20],
+                bytes[pos + 21],
+            ]) as usize;
+            let name_start = pos + 30;
+            let name =
+                String::from_utf8_lossy(&bytes[name_start..name_start + namelen]).into_owned();
+            let data_start = name_start + namelen + extralen;
+            if name != "META-INF/MANIFEST.MF" && csize > 4 {
+                bytes[data_start + csize * 6 / 10] ^= 0xFF;
+                corrupted += 1;
+            }
+            pos = data_start + csize;
+        }
+        assert_eq!(corrupted, names.len(), "every data entry's deflate stream corrupted");
+        std::fs::write(&path, &bytes).expect("write back");
+        (path, mf_bytes)
+    }
+
+    /// Adversarial malformed-entry budget bypass. ZIP entries whose deflate
+    /// streams are corrupted mid-decompression yield bytes up to the
+    /// corruption point, then `read_to_end` returns Err. A walk that
+    /// `continue`s on that Err WITHOUT charging `buf.len()` lets N such
+    /// entries each decompress up to `MAX_ENTRY_BYTES` (512 MiB) of CPU +
+    /// transient memory while the cumulative `ArchiveByteBudget` never trips
+    /// — a zip-bomb-via-malformed-entries DoS that slips the budget defense
+    /// covering WELL-FORMED cumulative entries.
+    ///
+    /// With the charge-on-Err guard, the partial decompression is charged on
+    /// the Err path too, so a small injected budget trips and
+    /// `APK_AUDIT_BUDGET_EXCEEDED` fires. This test fails closed against
+    /// regression: revert the charge-on-Err and every entry errors-and-skips
+    /// uncharged, the budget never trips, and the finding disappears.
+    #[test]
+    fn malformed_deflate_entries_charge_partial_decompression_against_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Mildly-compressible 200 KiB body → multi-KiB deflate stream; a
+        // mid-stream corruption leaves a multi-KiB partial decompression
+        // before the decoder errors (≫ the tiny injected budget below).
+        let body: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+            .collect();
+        let names = ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin", "f.bin"];
+        let (path, mf_bytes) = make_malformed_deflate_apk(dir.path(), &names, &body);
+
+        let apk = shell_apk(&path, mf_bytes);
+        // 2048-byte budget: a single malformed entry's partial decompression
+        // already exceeds it, so the charge-on-Err trips the guard. An
+        // uncharged Err path would leave the budget untouched across all
+        // six entries.
+        let budget = crate::guard::ArchiveByteBudget::new(2048);
+        let findings = apk.audit_v1_manifest_mf_with_budget(budget);
+        let f = findings
+            .iter()
+            .find(|f| f.id == "APK_AUDIT_BUDGET_EXCEEDED")
+            .expect(
+                "APK_AUDIT_BUDGET_EXCEEDED must fire: malformed-deflate entries now charge \
+                 their partial decompression against the archive-wide budget",
+            );
+        assert_eq!(f.severity, crate::manifest::Severity::Medium);
+        assert_eq!(f.cwe, Some(409));
+        // The walk halted on the budget trip mid-stream, so the verified Info
+        // must not also fire (it would contradict the budget-exceeded Medium).
+        assert!(
+            findings.iter().all(|f| f.id != "V1_MANIFEST_VERIFIED"),
+            "V1_MANIFEST_VERIFIED suppressed when the malformed-entry walk halts on budget"
         );
     }
 }
