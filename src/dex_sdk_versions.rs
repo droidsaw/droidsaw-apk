@@ -325,10 +325,14 @@ fn extract_version(s: &str) -> Option<String> {
         let mut segments: u32 = 0;
         let mut last_end = start;
         loop {
+            let seg_start = i;
             while bytes.get(i).copied().is_some_and(|b| b.is_ascii_digit()) {
                 i = i.saturating_add(1);
             }
-            if i == last_end {
+            // A segment with no digits (e.g. a trailing '.') ends the match.
+            // `last_end` only ever advances to a digit-run end, so a trailing
+            // separator is never included in the returned slice.
+            if i == seg_start {
                 break;
             }
             segments = segments.saturating_add(1);
@@ -384,6 +388,26 @@ mod tests {
         assert_eq!(extract_version("v2.3"), Some("2.3".to_string()));
         assert_eq!(extract_version("no version here"), None);
         assert_eq!(extract_version("just 5 a single number"), None);
+    }
+
+    #[test]
+    fn extract_version_excludes_trailing_separator() {
+        // A trailing '.' must not be swept into the returned slice
+        // (regression: extract_version returned "6606." — a non-shaped
+        // value that broke the MAJOR.MINOR(.PATCH) contract).
+        assert_eq!(extract_version("6606."), None); // single segment, not a version
+        assert_eq!(extract_version("1.2."), Some("1.2".to_string()));
+        assert_eq!(extract_version("1.2.3."), Some("1.2.3".to_string()));
+        assert_eq!(extract_version("v1.2.x"), Some("1.2".to_string()));
+        // Whatever extract_version returns MUST satisfy is_version_shaped.
+        for s in ["6606.", "1.2.", "1.2.3.", "foo 5.1.6 bar", "v2.3", "9.9.9.9."] {
+            if let Some(v) = extract_version(s) {
+                assert!(
+                    is_version_shaped(&v),
+                    "extract_version returned non-shaped value {v:?}"
+                );
+            }
+        }
     }
 
     #[test]
