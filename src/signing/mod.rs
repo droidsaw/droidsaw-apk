@@ -1580,11 +1580,19 @@ impl SigningInfo {
 
         // A.3 — v4 `.idsig` sidecar findings.
         if let Some(ref v4) = self.v4_signature {
+            // `log2_block_size` is an attacker-controlled byte from the .idsig
+            // sidecar (AOSP mandates 12 / 4096 B). `1 << n` overflows for n >= 32,
+            // so derive the block size via `checked_shl`, falling back to 0 for
+            // implausible exponents. The raw byte is preserved for emit roundtrip
+            // and never clamped at parse.
+            let block_size = 1u64
+                .checked_shl(u32::from(v4.hashing.log2_block_size))
+                .unwrap_or(0);
             findings.push(Finding::new("V4_SIDECAR_PRESENT", droidsaw_common::Layer::Apk, Severity::Info, format!(
                     "v4 fs-verity sidecar present (version={}, hash={}, block_size={}, sig_algo={:#x}, apk_digest={} bytes)",
                     v4.version,
                     v4.hash_algorithm_name(),
-                    1u32 << u32::from(v4.hashing.log2_block_size),
+                    block_size,
                     v4.signing.signature_algorithm_id,
                     v4.signing.apk_digest.len()
                 )));
@@ -2534,6 +2542,66 @@ mod tests {
         out.extend_from_slice(&lp(&hashing));
         out.extend_from_slice(&lp(&signing));
         out
+    }
+
+    /// Variant of `synth_idsig` with a caller-chosen `log2_block_size` byte,
+    /// for exercising the V4_SIDECAR_PRESENT block-size overflow guard.
+    fn synth_idsig_with_block_log2(apk_digest: &[u8], hash_algo: u32, log2_block_size: u8) -> Vec<u8> {
+        let mut hashing = Vec::new();
+        hashing.extend_from_slice(&hash_algo.to_le_bytes());
+        hashing.push(log2_block_size);
+        hashing.extend_from_slice(&lp(&[0xAA; 8]));
+        hashing.extend_from_slice(&lp(&[0xBB; 32]));
+
+        let mut signing = Vec::new();
+        signing.extend_from_slice(&lp(apk_digest));
+        signing.extend_from_slice(&lp(&[0xCC; 64]));
+        signing.extend_from_slice(&lp(&[]));
+        signing.extend_from_slice(&lp(&[0xDD; 91]));
+        signing.extend_from_slice(&0x0103u32.to_le_bytes());
+        signing.extend_from_slice(&lp(&[0xEE; 256]));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&lp(&hashing));
+        out.extend_from_slice(&lp(&signing));
+        out
+    }
+
+    #[test]
+    fn v4_sidecar_present_no_panic_on_overflow_block_size() {
+        // `log2_block_size` is an attacker-controlled byte; `1u32 << n` aborted
+        // for n >= 32. The V4_SIDECAR_PRESENT finding must derive block_size via
+        // a checked u64 shift and report 0 (rather than abort) once the shift is
+        // out of range (n >= 64). Covers 32 and 63 (formerly-aborting u32 range,
+        // now valid u64 shifts), 64 (first u64 overflow → 0), and 255 (u8 max).
+        let digest = vec![0x42u8; 32];
+        let apk_content = vec![0u8; 4096];
+        for log2 in [32u8, 63, 64, 255] {
+            let sidecar = synth_idsig_with_block_log2(&digest, 1, log2);
+            let mut info = SigningInfo::default();
+            info.attach_v4_sidecar(&sidecar, &apk_content).expect("attach");
+            // Reaching this line at all is the regression check: it aborted on
+            // `1u32 << n` overflow for n >= 32.
+            let findings = info.security_findings_at(fixed_now());
+            let present = findings
+                .iter()
+                .find(|f| f.id == "V4_SIDECAR_PRESENT")
+                .expect("V4_SIDECAR_PRESENT must fire");
+            if log2 >= 64 {
+                assert!(
+                    present.detail.contains("block_size=0"),
+                    "out-of-range log2_block_size={log2} must report block_size=0, got: {}",
+                    present.detail
+                );
+            } else {
+                assert!(
+                    !present.detail.contains("block_size=0"),
+                    "in-range log2_block_size={log2} must report a nonzero block_size, got: {}",
+                    present.detail
+                );
+            }
+        }
     }
 
     /// Variant of `synth_idsig` that emits a `raw_root_hash` field of
