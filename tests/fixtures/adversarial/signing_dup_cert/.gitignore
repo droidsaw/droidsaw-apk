@@ -1,0 +1,5 @@
+# Synthetic fixture bytes are regenerated on demand by the test-as-generator
+# `cargo test --test signing_dup_cert_seeds -- --ignored regenerate`. Only the
+# generator + this .gitkeep are committed; the bytes themselves are not.
+*.bin
+!.gitkeep

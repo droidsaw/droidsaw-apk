@@ -123,6 +123,10 @@ fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         ("head-tail-mismatch", build(&[v2_pair()], 1, b"")),
         // Janus (CVE-2017-13156): dex\n prefix in front of a valid block.
         ("janus-dex-prefix", build(&[v2_pair()], 0, b"dex\n")),
+        // Two v2 blocks under the same ID — an AOSP-tolerated first-wins state
+        // (NOT a re-read; the walk advances ≥ 8 bytes per pair). Surfaced as
+        // DUPLICATE_SIGNING_BLOCK_ID. The walk records the ID twice.
+        ("dup-v2-id", build(&[v2_pair(), v2_pair()], 0, b"")),
     ]
 }
 
@@ -191,21 +195,37 @@ fn each_seed_reaches_its_intended_branch() {
     assert!(s.v2_present, "block after the prefix must still parse v2");
 }
 
-/// All seeds are panic-free corpus inputs (no duplicate pair IDs that would
-/// trip the harness's uniqueness invariant; no malformation that panics).
+/// Every seed parses without panicking, and the seed corpus exercises the
+/// duplicate-ID path: a repeated block ID is an AOSP-tolerated first-wins state
+/// (NOT a parser re-read — the pair-walk advances ≥ 8 bytes per pair), so the
+/// walk records the duplicate rather than rejecting or looping. The `dup-v2-id`
+/// seed pins that the duplicate IS recorded in `signing_block_ids`.
 #[test]
-fn seeds_have_unique_ids_and_do_not_panic() {
-    for (name, bytes) in seeds() {
-        let s = detect(&bytes);
-        let mut seen = std::collections::HashSet::new();
-        for &id in &s.signing_block_ids {
-            assert!(
-                seen.insert(id),
-                "seed {name} records duplicate signing_block_id {id:#010x} — \
-                 would trip fuzz invariant 2 on load"
-            );
-        }
+fn seeds_do_not_panic_and_dup_is_recorded() {
+    for (_, bytes) in seeds() {
+        // detect() would panic on a bounds bug; reaching the next iteration is
+        // the assertion.
+        let _ = detect(&bytes);
     }
+
+    let dup = detect(
+        &seeds()
+            .into_iter()
+            .find(|(n, _)| *n == "dup-v2-id")
+            .expect("dup-v2-id seed present")
+            .1,
+    );
+    let v2_count = dup
+        .signing_block_ids
+        .iter()
+        .filter(|&&id| id == ID_V2)
+        .count();
+    assert_eq!(
+        v2_count, 2,
+        "dup-v2-id seed must record the repeated v2 id twice (first-wins, not \
+         deduped); got signing_block_ids = {:#010x?}",
+        dup.signing_block_ids
+    );
 }
 
 /// Generator (ignored by default): writes the seed table to the fuzz corpus.
