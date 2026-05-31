@@ -95,3 +95,36 @@ rule custom_prng
     condition:
         $prng
 }
+
+rule des_weak_cipher
+{
+    meta:
+        category = "crypto"
+        description = "DES / Triple-DES (DESede) — single DES has a 56-bit key (brute-forceable); 3DES is deprecated (64-bit block, Sweet32 birthday attack). Prefer AES-GCM."
+        severity = "high"
+        cwe = "CWE-327"
+
+    strings:
+        $des1 = "DES/ECB" ascii wide nocase
+        $des2 = "DES/CBC" ascii wide nocase
+        $des3 = "DESede" ascii wide nocase fullword
+        $des4 = "Cipher.getInstance(\"DES" ascii wide nocase
+
+    condition:
+        any of them
+}
+
+rule blowfish_weak_cipher
+{
+    meta:
+        category = "crypto"
+        description = "Blowfish block cipher — 64-bit block exposes Sweet32 birthday-bound collisions on long ciphertexts; superseded by AES. Flag for review."
+        severity = "medium"
+        cwe = "CWE-327"
+
+    strings:
+        $bf1 = "Blowfish" ascii wide nocase fullword
+
+    condition:
+        any of them
+}

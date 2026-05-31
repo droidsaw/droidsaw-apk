@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bundled YARA crypto rules now cover DES / Triple-DES (`des_weak_cipher`, High)
+  and Blowfish (`blowfish_weak_cipher`, Medium). The `DES/ECB`, `DES/CBC`,
+  `DESede`, and `Cipher.getInstance("DES…")` JCA idioms surface as `YARA_CRYPTO`,
+  and re-tag to `LIBRARY_CRYPTO` (Info) when the match lands in a DEX that also
+  carries a known third-party-library namespace marker.
+
 ### Fixed
 
 - Correct Master Key II CVE attribution in `manifest_mf_audit`. CVE-2014-1709

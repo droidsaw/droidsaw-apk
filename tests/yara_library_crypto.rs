@@ -258,6 +258,76 @@ fn crashlytics_crypto_downgrades_to_library_crypto() {
     );
 }
 
+// ───────── des/blowfish rule coverage (vendor + library paths) ──────────
+
+#[test]
+fn vendor_blowfish_flags_yara_crypto_medium() {
+    // A vendor-only DEX shipping Blowfish (no allowlisted library
+    // namespace). The `blowfish_weak_cipher` rule (severity medium) must
+    // surface as YARA_CRYPTO at Medium — the rule's match-and-emit path is
+    // exercised directly, not only through the library-downgrade path.
+    let mut extra = Vec::new();
+    extra.extend_from_slice(b"Lcom/example/crypto/LegacyBlowfish;");
+    extra.extend_from_slice(b"\x00Blowfish\x00"); // matches blowfish_weak_cipher $bf1 (fullword)
+
+    let dex = synth_dex_with_extra_bytes(&extra);
+    let apk_bytes = synth_apk_with_dex(&[("classes.dex", &dex)]);
+    let path = write_to_tmp("vendor_blowfish.apk", &apk_bytes);
+    let apk = Apk::parse(&path).expect("parse");
+    let findings = apk.audit_security();
+
+    let yara_crypto: Vec<_> = findings.iter().filter(|f| f.id == "YARA_CRYPTO").collect();
+    let library_crypto: Vec<_> = findings
+        .iter()
+        .filter(|f| f.id == "LIBRARY_CRYPTO")
+        .collect();
+
+    assert!(
+        library_crypto.is_empty(),
+        "vendor-only Blowfish DEX must NOT be re-tagged LIBRARY_CRYPTO; got: {:?}",
+        library_crypto,
+    );
+    let bf = yara_crypto
+        .iter()
+        .find(|f| f.detail.contains("blowfish_weak_cipher"))
+        .expect("expected a YARA_CRYPTO finding from blowfish_weak_cipher");
+    assert_eq!(
+        bf.severity,
+        droidsaw_common::Severity::Medium,
+        "Blowfish rule severity must surface as Medium; got: {:?}",
+        bf.severity,
+    );
+}
+
+#[test]
+fn vendor_desede_variant_flags_yara_crypto_high() {
+    // The `$des3 = "DESede" ... fullword` atom must match the JCA
+    // Triple-DES idiom `DESede/CBC/PKCS5Padding` (the `/` is a non-word
+    // boundary, so `fullword` does not suppress it). Vendor DEX, no
+    // library namespace → YARA_CRYPTO at High.
+    let mut extra = Vec::new();
+    extra.extend_from_slice(b"Lcom/example/crypto/TripleDes;");
+    extra.extend_from_slice(b"\x00DESede/CBC/PKCS5Padding\x00"); // matches des_weak_cipher $des3
+
+    let dex = synth_dex_with_extra_bytes(&extra);
+    let apk_bytes = synth_apk_with_dex(&[("classes.dex", &dex)]);
+    let path = write_to_tmp("vendor_desede.apk", &apk_bytes);
+    let apk = Apk::parse(&path).expect("parse");
+    let findings = apk.audit_security();
+
+    let yara_crypto: Vec<_> = findings.iter().filter(|f| f.id == "YARA_CRYPTO").collect();
+    let des = yara_crypto
+        .iter()
+        .find(|f| f.detail.contains("des_weak_cipher"))
+        .expect("expected a YARA_CRYPTO finding from des_weak_cipher (DESede variant)");
+    assert_eq!(
+        des.severity,
+        droidsaw_common::Severity::High,
+        "DES/3DES rule severity must surface as High; got: {:?}",
+        des.severity,
+    );
+}
+
 // ───────── acceptance gate 3 (multi-library): multiple namespaces listed ─
 
 #[test]
