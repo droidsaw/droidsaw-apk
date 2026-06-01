@@ -233,6 +233,52 @@ impl super::Apk {
             }
         }
 
+        // 8a. DEX string-pool entropy — standalone surfacing of a signal
+        // that otherwise only feeds the ObfuscatorBucket composite. A high
+        // fraction of high-Shannon-entropy strings in the primary DEX
+        // string pool is a heuristic indicator that the pool is encrypted
+        // or encoded (a packer/obfuscator that conceals string literals).
+        //
+        // `extract_primary_dex_features` parses the primary `classes.dex`
+        // (no `DexFile` is cached on `Apk`); this is the one parse this
+        // read-only audit step costs. On parse failure it routes through
+        // `byte_level_fallback`, which zeroes both entropy signals — so the
+        // `> 0.10` gate produces NO finding on unparseable/adversarial DEX
+        // rather than panicking or false-firing.
+        let dex_features = crate::obfuscation::extract_primary_dex_features(self);
+        // Firing condition mirrors the ObfuscatorBucket gate in
+        // obfuscation.rs (`dex.high_entropy_string_pct > 0.10`), which is
+        // the source-of-truth threshold — kept in sync, not re-tuned here.
+        if dex_features.high_entropy_string_pct > 0.10 {
+            // Bimodality is NOT a gate (a fully-encrypted pool is unimodal-
+            // high and would be a false negative under an AND-conjunction).
+            // It only labels the encryption shape: `> 0.555` (Sarle's b,
+            // the textbook bimodality threshold) is a plaintext+ciphertext
+            // mix; at-or-below is a uniform high-entropy pool.
+            let label = if dex_features.string_pool_entropy_bimodality > 0.555 {
+                "partial-encryption mix (plaintext + ciphertext strings)"
+            } else {
+                "uniform high-entropy (full encryption)"
+            };
+            // NOTE: RN/Hermes bundles (`self.hbc.is_some()`) are a CANDIDATE
+            // suppression target IF a future F-Droid corpus FP read shows
+            // false positives there. It is deliberately NOT applied now —
+            // any suppression or threshold tune is gated on corpus
+            // measurement plus owner sign-off (proof-before-suppress).
+            findings.push(crate::manifest::Finding::new(
+                "DEX_HIGH_ENTROPY_STRING_POOL",
+                droidsaw_common::Layer::Dex,
+                crate::manifest::Severity::Info,
+                format!(
+                    "{:.0}% of primary-DEX string-pool entries have high Shannon \
+                     entropy (>4.5 bits/byte): {label}. Heuristic indicator of an \
+                     encrypted/encoded string pool — not a determination of malice \
+                     and not a claim of defeating the obfuscation.",
+                    dex_features.high_entropy_string_pct * 100.0
+                ),
+            ));
+        }
+
         // Reflection density
         if self.reflection_count > 10 {
             let severity = if self.reflection_count > 30 {

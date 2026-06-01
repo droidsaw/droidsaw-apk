@@ -302,7 +302,7 @@ pub fn byte_level_fallback(dex_bytes: &[u8]) -> DexObfuscationFeatures {
 /// Run DEX feature extraction on the primary `classes.dex`. Returns
 /// the dex-side feature bag; on parse failure, falls back to the
 /// byte-level scanner.
-fn extract_primary_dex_features(apk: &crate::apk::Apk) -> DexObfuscationFeatures {
+pub(crate) fn extract_primary_dex_features(apk: &crate::apk::Apk) -> DexObfuscationFeatures {
     let Some(primary) = apk.dex.first() else {
         return DexObfuscationFeatures {
             class_count: 0,
