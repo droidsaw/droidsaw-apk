@@ -338,6 +338,14 @@ pub(crate) fn extract_primary_dex_features(apk: &crate::apk::Apk) -> DexObfuscat
     }
 }
 
+/// Firing threshold for the high-entropy string-pool signal:
+/// fraction of high-Shannon-entropy primary-DEX string-pool entries.
+pub(crate) const HIGH_ENTROPY_STRING_PCT_GATE: f32 = 0.10;
+
+/// Bimodality label cut (Sarle's bimodality coefficient): above this
+/// is a plaintext+ciphertext mix, at-or-below is a uniform pool.
+pub(crate) const STRING_POOL_BIMODALITY_GATE: f32 = 0.555;
+
 /// Compose APK-layer + DEX-layer features into a bucket
 /// classification.
 ///
@@ -375,8 +383,8 @@ pub fn compose_bucket(
             || dex.dex_header_anomalies.unaligned_section_offsets > 0
             || dex.dex_header_anomalies.map_off_zero
             || dex.dex_header_anomalies.data_off_unaligned,
-        high_entropy_strings: dex.high_entropy_string_pct > 0.10,
-        bimodal_string_entropy: dex.string_pool_entropy_bimodality > 0.555,
+        high_entropy_strings: dex.high_entropy_string_pct > HIGH_ENTROPY_STRING_PCT_GATE,
+        bimodal_string_entropy: dex.string_pool_entropy_bimodality > STRING_POOL_BIMODALITY_GATE,
     };
 
     let any_commercial_signal = !signals.native_lib_hits.is_empty()

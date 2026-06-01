@@ -127,6 +127,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_audit_security"
+path = "fuzz_targets/fuzz_audit_security.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_v1_pkcs7"
 path = "fuzz_targets/fuzz_v1_pkcs7.rs"
 test = false

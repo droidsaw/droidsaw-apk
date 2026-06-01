@@ -243,19 +243,21 @@ impl super::Apk {
         // (no `DexFile` is cached on `Apk`); this is the one parse this
         // read-only audit step costs. On parse failure it routes through
         // `byte_level_fallback`, which zeroes both entropy signals — so the
-        // `> 0.10` gate produces NO finding on unparseable/adversarial DEX
+        // gate produces NO finding on unparseable/adversarial DEX
         // rather than panicking or false-firing.
         let dex_features = crate::obfuscation::extract_primary_dex_features(self);
-        // Firing condition mirrors the ObfuscatorBucket gate in
-        // obfuscation.rs (`dex.high_entropy_string_pct > 0.10`), which is
-        // the source-of-truth threshold — kept in sync, not re-tuned here.
-        if dex_features.high_entropy_string_pct > 0.10 {
+        // Firing condition shares the ObfuscatorBucket gate threshold in
+        // obfuscation.rs (`HIGH_ENTROPY_STRING_PCT_GATE`).
+        if dex_features.high_entropy_string_pct > crate::obfuscation::HIGH_ENTROPY_STRING_PCT_GATE {
             // Bimodality is NOT a gate (a fully-encrypted pool is unimodal-
             // high and would be a false negative under an AND-conjunction).
-            // It only labels the encryption shape: `> 0.555` (Sarle's b,
-            // the textbook bimodality threshold) is a plaintext+ciphertext
-            // mix; at-or-below is a uniform high-entropy pool.
-            let label = if dex_features.string_pool_entropy_bimodality > 0.555 {
+            // It only labels the encryption shape: above
+            // `STRING_POOL_BIMODALITY_GATE` (Sarle's b, the textbook
+            // bimodality threshold) is a plaintext+ciphertext mix;
+            // at-or-below is a uniform high-entropy pool.
+            let label = if dex_features.string_pool_entropy_bimodality
+                > crate::obfuscation::STRING_POOL_BIMODALITY_GATE
+            {
                 "partial-encryption mix (plaintext + ciphertext strings)"
             } else {
                 "uniform high-entropy (full encryption)"
