@@ -348,6 +348,7 @@ mod tests {
             high_entropy_string_pct: 0.0,
             string_pool_entropy_bimodality: 0.0,
             dex_header_anomalies: DexHeaderAnomalies::default(),
+            main_package_class_count: None,
         }
     }
 

@@ -296,6 +296,9 @@ pub fn byte_level_fallback(dex_bytes: &[u8]) -> DexObfuscationFeatures {
         high_entropy_string_pct: 0.0,
         string_pool_entropy_bimodality: 0.0,
         dex_header_anomalies: DexHeaderAnomalies::default(),
+        // No DEX parse on the byte-level fallback path ⇒ no main-package
+        // stratum available.
+        main_package_class_count: None,
     }
 }
 
@@ -319,10 +322,18 @@ pub(crate) fn extract_primary_dex_features(apk: &crate::apk::Apk) -> DexObfuscat
             high_entropy_string_pct: 0.0,
             string_pool_entropy_bimodality: 0.0,
             dex_header_anomalies: DexHeaderAnomalies::default(),
+            main_package_class_count: None,
         };
     };
+    // Thread the app's declared package (Wermke main-package isolation).
+    // The manifest `package` is plain data passed as a `&str`; the dex
+    // extractor stays manifest-free. The DEX parse below dominates cost,
+    // so decoding the manifest here is negligible.
+    let main_package = apk.decode_manifest().map(|m| m.package);
     match droidsaw_dex::parser::DexFile::parse(&primary.data, None) {
-        Ok(dex) => droidsaw_dex::obfuscation_features::extract(&dex),
+        Ok(dex) => {
+            droidsaw_dex::obfuscation_features::extract_with_package(&dex, main_package.as_deref())
+        }
         Err(_) => byte_level_fallback(&primary.data),
     }
 }
@@ -441,6 +452,7 @@ mod tests {
             high_entropy_string_pct: 0.0,
             string_pool_entropy_bimodality: 0.0,
             dex_header_anomalies: DexHeaderAnomalies::default(),
+            main_package_class_count: None,
         }
     }
 
