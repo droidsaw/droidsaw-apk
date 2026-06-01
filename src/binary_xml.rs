@@ -1447,3 +1447,42 @@ fn decode_utf16_string(data: &[u8], offset: usize) -> anyhow::Result<(String, bo
         Err(_) => Ok((String::from_utf16_lossy(&chars), true)),
     }
 }
+
+#[cfg(test)]
+mod axml_negative_properties {
+    //! Negative properties for `BinaryXml::decode`: a malformed AXML envelope
+    //! must surface a typed `ApkError`, never `Ok` of a silently-empty/partial
+    //! tree. Each generator targets one accept-gate.
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // An AXML chunk shorter than the 8-byte ResChunk_header is a typed
+        // `Truncated`, never `Ok` of an empty tree.
+        #[test]
+        fn axml_too_short_is_truncated(bytes in prop::collection::vec(any::<u8>(), 0..8)) {
+            let r = BinaryXml::decode(&bytes);
+            prop_assert!(
+                matches!(r, Err(ApkError::Truncated { .. })),
+                "expected Truncated for {}-byte input, got {r:?}",
+                bytes.len()
+            );
+        }
+
+        // A well-sized chunk whose leading magic u32 is not `CHUNK_AXML`
+        // (0x0008_0003) is a typed `BadMagic`, never silently accepted.
+        #[test]
+        fn axml_bad_magic_is_typed_err(
+            magic in any::<u32>().prop_filter("exclude AXML magic", |m| *m != 0x0008_0003),
+            tail in prop::collection::vec(any::<u8>(), 4..32),
+        ) {
+            let mut buf = magic.to_le_bytes().to_vec();
+            buf.extend_from_slice(&tail);
+            let r = BinaryXml::decode(&buf);
+            prop_assert!(
+                matches!(r, Err(ApkError::BadMagic { .. })),
+                "expected BadMagic for magic={magic:#010x}, got {r:?}"
+            );
+        }
+    }
+}

@@ -1815,6 +1815,56 @@ mod global_strings_tests {
         out
     }
 
+    /// Negative properties for `ResourceTable::parse` (ARSC). The ARSC contract
+    /// is **lenient-parse + Finding**, not hard-error: a malformed top-level
+    /// envelope is tolerated and recorded as a typed Finding. Asserting `Err`
+    /// here would mis-frame that documented contract — so each property asserts
+    /// `Ok` AND the specific Finding id.
+    mod negative_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        proptest! {
+            // A declared `total_size` (RES_TABLE header @ byte 4) that disagrees
+            // with the actual byte length parses Ok and records
+            // ARSC_TOTAL_SIZE_MISMATCH (the TARmageddon-shape smuggling guard).
+            #[test]
+            fn arsc_total_size_mismatch_is_ok_plus_finding(delta in 1u32..100_000) {
+                let mut raw = arsc_with_two_global_strings("a", "b");
+                let wrong = (raw.len() as u32).wrapping_add(delta);
+                put_u32(&mut raw, 4, wrong);
+                let rt = ResourceTable::parse(&raw).expect("lenient parse stays Ok");
+                prop_assert!(
+                    rt.findings.iter().any(|f| f.id == ARSC_TOTAL_SIZE_MISMATCH),
+                    "expected ARSC_TOTAL_SIZE_MISMATCH; got {:?}",
+                    rt.findings.iter().map(|f| f.id.clone()).collect::<Vec<_>>()
+                );
+            }
+
+            // An undersized RES_TABLE `header_size` (@ byte 2, < 12) is
+            // recoverable-lenient: Ok + ARSC_CHUNK_HEADER_SIZE_UNDERSIZED (the
+            // table is unparseable but the parse does not hard-error).
+            #[test]
+            fn arsc_undersized_table_header_is_ok_plus_finding(hs in 0u16..12) {
+                let mut raw = arsc_with_two_global_strings("a", "b");
+                put_u16(&mut raw, 2, hs);
+                let rt = ResourceTable::parse(&raw).expect("lenient parse stays Ok");
+                prop_assert!(
+                    rt.findings.iter().any(|f| f.id == ARSC_CHUNK_HEADER_SIZE_UNDERSIZED),
+                    "expected ARSC_CHUNK_HEADER_SIZE_UNDERSIZED; got {:?}",
+                    rt.findings.iter().map(|f| f.id.clone()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
     #[test]
     fn parse_populates_global_strings_with_pool_entries() {
         let raw = arsc_with_two_global_strings("hello", "world");
