@@ -201,15 +201,11 @@ const NATIVE_LIB_FINGERPRINTS: &[(&str, KnownVendor)] = &[
 ];
 
 /// Application-class fingerprints — `(class_name, vendor)`. Same
-/// adversary-resistance caveat as `NATIVE_LIB_FINGERPRINTS`.
-///
-/// **Currently unused** — wiring requires AXML manifest traversal
-/// for the `application@android:name` attribute, which the
-/// `binary_xml` namespace-aware accessor can do but the integrator
-/// here doesn't yet thread through. Filed as a manifest-application-
-/// class-fingerprint follow-up. Kept here as the reference data so
-/// a follow-up diff is constants-only.
-#[allow(dead_code, reason = "Reference data for the manifest-application-class-fingerprint follow-up; consumed by no production code yet.")]
+/// adversary-resistance caveat as `NATIVE_LIB_FINGERPRINTS`: the
+/// match is exact equality, so a vendor that customises its
+/// entry-point class name evades it. Matched in
+/// [`apk_layer_fingerprints`] against the manifest's
+/// `<application android:name>` and every declared component class.
 const APPLICATION_CLASS_FINGERPRINTS: &[(&str, KnownVendor)] = &[
     ("com.secneo.apkwrapper.AW", KnownVendor::Bangcle),
     ("com.secneo.apkwrapper.H", KnownVendor::Bangcle),
@@ -248,11 +244,28 @@ pub fn apk_layer_fingerprints(apk: &crate::apk::Apk) -> ApkObfuscationFeatures {
     }
     native_libs.sort();
 
-    // Manifest flag detection: stub here. Full AXML traversal would
-    // walk apk.manifest_tree for the application@android:name attr;
-    // wiring that requires the binary_xml namespace-aware accessor
-    // which exists today but is verbose. Filed as follow-up.
-    let manifest_obfuscation_flags = ManifestObfuscationFlags::default();
+    // Manifest application-class fingerprinting: decode the manifest
+    // and match the `<application android:name>` FQCN and every
+    // declared component class against APPLICATION_CLASS_FINGERPRINTS
+    // by exact equality (mirroring the NATIVE_LIB_FINGERPRINTS loop
+    // above). The first hit attributes the vendor. A manifest that
+    // does not decode, or one whose candidate classes match nothing,
+    // leaves the flags at their conservative default.
+    let mut manifest_obfuscation_flags = ManifestObfuscationFlags::default();
+    if let Some(manifest) = apk.decode_manifest() {
+        let candidates = manifest
+            .application_name
+            .iter()
+            .chain(manifest.components.iter().map(|c| &c.name));
+        'candidates: for name in candidates {
+            for (pattern, vendor) in APPLICATION_CLASS_FINGERPRINTS {
+                if name.as_str() == *pattern {
+                    manifest_obfuscation_flags.application_class_is_vendor_runtime = Some(*vendor);
+                    break 'candidates;
+                }
+            }
+        }
+    }
 
     // Signing scheme detection: derive from apk.signing_info if
     // available. The signing module exposes `v1_present`, `v2_present`,

@@ -37,6 +37,14 @@ pub struct Manifest {
     /// `android:sharedUserId` — deprecated but still valid, apps sharing a
     /// UID share process memory and permissions.
     pub shared_user_id: Option<String>,
+    /// `android:name` on `<application>` — the fully-qualified class
+    /// name of the custom `Application` subclass (e.g.
+    /// `com.example.App`). Commercial shielding/runtime vendors install
+    /// their own application entry-point class here (e.g.
+    /// `com.apiguard3.runtime.ApplicationWrapper`), which the
+    /// obfuscation-feature extractor matches against the
+    /// application-class fingerprint table. `None` when absent.
+    pub application_name: Option<String>,
     /// Application display label (may be a resource reference like `@0x7f...`)
     pub label: Option<String>,
     /// `android:icon` on `<application>`, raw as it appears in the
@@ -613,6 +621,7 @@ impl Manifest {
 
         // <application>
         if let Some(app) = find_child(root, "application") {
+            manifest.application_name = attr_value(app, NS_ANDROID, "name");
             manifest.label = attr_value(app, NS_ANDROID, "label");
             manifest.icon = attr_value(app, NS_ANDROID, "icon");
             manifest.round_icon = attr_value(app, NS_ANDROID, "roundIcon");
