@@ -82,6 +82,7 @@ signing-block scheme IDs. Provenance cited in each file's header.
 | `fuzz_v1_pkcs7`              | `dictionaries/signing_block.dict`   |
 | `fuzz_v4_sidecar`            | `dictionaries/signing_block.dict`   |
 | `fuzz_subject_dn`            | `dictionaries/signing_block.dict`   |
+| `fuzz_signing_sf`           | `dictionaries/signing_sf.dict`      |
 
 Append `-- -dict=fuzz/dictionaries/<name>.dict` to any `cargo fuzz run`:
 

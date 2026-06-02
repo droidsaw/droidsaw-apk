@@ -1,0 +1,37 @@
+# signing_sf.dict — libFuzzer dictionary for the v1 `.SF` / `MANIFEST.MF`
+# signature-file parser.
+#
+# Used by: fuzz_signing_sf.
+#
+# Token provenance: SF/MF header keys recognized by
+# droidsaw-apk/src/signing_sf.rs (parse + slice_manifest_mf_stanzas) and
+# droidsaw-apk/src/manifest_mf.rs (unfold_continuations). Header names are
+# the JAR-manifest attributes defined by
+# java.util.jar.Attributes.Name + the AOSP rollback-protection header
+# X-Android-APK-Signed.
+#
+# Format reference:
+#   https://docs.oracle.com/javase/8/docs/technotes/guides/jar/jar.html
+#   https://source.android.com/docs/security/features/apksigning
+
+# === SF main-attributes header keys ===
+sha256_digest_manifest="SHA-256-Digest-Manifest:"
+x_android_apk_signed="X-Android-APK-Signed:"
+signature_version="Signature-Version: 1.0"
+
+# === MANIFEST.MF main-attributes header key ===
+manifest_version="Manifest-Version: 1.0"
+
+# === Per-`Name:` stanza header keys ===
+name_header="Name:"
+sha256_digest="SHA-256-Digest:"
+sha1_digest="SHA1-Digest:"
+
+# === Stanza terminators (blank line) ===
+# libFuzzer dictionaries accept only \\, \" and \xHH escapes — not \r/\n
+# shorthand — so CR (0x0d) and LF (0x0a) are written as hex.
+crlf_blank="\x0d\x0a\x0d\x0a"
+lf_blank="\x0a\x0a"
+
+# === Continuation marker (CRLF + single leading space, 72-byte wrap) ===
+continuation="\x0d\x0a "
