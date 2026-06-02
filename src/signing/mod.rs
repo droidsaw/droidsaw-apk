@@ -788,6 +788,15 @@ impl SigningInfo {
             let Ok(pair_size) = usize::try_from(pair_size_u64) else {
                 break;
             };
+            // A pair must be at least 4 bytes to hold its uint32 ID. AOSP's
+            // `getLenPrefixedSlice` throws BufferUnderflow on a shorter pair
+            // and rejects the whole signing block; abort the walk rather than
+            // reading a phantom ID from bytes outside the declared pair — that
+            // read would record a spurious `signing_block_id` (and, for a
+            // zero-size pair, a duplicate of the prior pair's id).
+            if pair_size < 4 {
+                break;
+            }
             let pair_id = read_u32_le_at(pair_hdr, 8);
 
             let Some(pair_data_start) = pos.checked_add(12) else {
@@ -3583,6 +3592,49 @@ mod tests {
                 .iter()
                 .all(|f| f.id != "SIGNING_BLOCK_SIZE_MISMATCH"),
             "no mismatch finding when head == tail"
+        );
+    }
+
+    /// Regression: a signing-block ID-value pair whose declared size is
+    /// less than 4 cannot hold its mandatory uint32 ID. The pair walk must
+    /// abort on it (AOSP's `getLenPrefixedSlice` throws BufferUnderflow and
+    /// rejects the block) rather than read a phantom ID from bytes outside
+    /// the pair. A zero-size pair otherwise re-reads the prior pair's id,
+    /// recording a duplicate `signing_block_id`.
+    ///
+    /// Bytes (synthetic, 112 B): trailing EOCD with `cd_offset = 0x5a` →
+    /// APK Signing Block at offset 0 with head == tail size (0x52); pair 1 =
+    /// `[len=12][id=0x00000000][8-byte value]`, pair 2 = `[len=0]`
+    /// (undersized). The walk must stop at pair 2.
+    #[test]
+    fn detect_signing_block_undersized_pair_aborts_no_duplicate_id() {
+        let apk: [u8; 112] = [
+            0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbe, 0xe5, 0xa5, 0xa5, 0xa5, 0x06, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70,
+            0x5a, 0x5a, 0x5a, 0x5a, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x18, 0x09, 0x2b, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x52, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x41, 0x50, 0x4b, 0x20, 0x53, 0x69, 0x67, 0x20, 0x42, 0x6c,
+            0x6f, 0x63, 0x6b, 0x20, 0x34, 0x32, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut info = SigningInfo::default();
+        info.detect_signing_block(&apk); // must not panic
+
+        // Invariant (mirrors the fuzz harness): no duplicate signing_block_ids.
+        let mut seen = std::collections::HashSet::new();
+        for &id in &info.signing_block_ids {
+            assert!(
+                seen.insert(id),
+                "duplicate signing_block_id {id:#010x}: pair walk read a phantom id from an undersized pair"
+            );
+        }
+        // The walk records only the first (size=12) pair's id and stops at
+        // the zero-size pair 2.
+        assert_eq!(
+            info.signing_block_ids.as_slice(),
+            &[0x0000_0000],
+            "walk must abort at the sub-4-byte pair, recording only the first pair's id"
         );
     }
 
