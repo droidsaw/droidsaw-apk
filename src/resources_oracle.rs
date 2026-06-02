@@ -449,9 +449,12 @@ fn walk_package_chunk(
                 let is_sparse = flags_byte & FLAG_SPARSE != 0;
                 let is_offset16 = flags_byte & FLAG_OFFSET16 != 0;
 
-                if type_id_byte != 0 {
-                    type_ids.push(type_id_byte);
-                }
+                // type_id is committed per counted entry (below), not eagerly
+                // per type-chunk header: production's to_shape() derives
+                // type_id_count from the type byte of each parsed entry's
+                // resource ID, so a type chunk yielding zero counted entries
+                // contributes no type_id (mirrors the deferred pkg_id commit
+                // at the end of this fn).
                 let ec = read_le_u32(
                     data,
                     body.checked_add(4).ok_or(ArscOracleError::ArithmeticOverflow {
@@ -603,8 +606,14 @@ fn walk_package_chunk(
                     }
 
                     // Each valid, key-named offset corresponds to one entry in
-                    // production's BTreeMap<ResourceId>. Mirror.
+                    // production's BTreeMap<ResourceId>. Mirror — and commit the
+                    // enclosing type chunk's type_id here, since production
+                    // derives type_id_count from each entry's resource-ID type
+                    // byte (= this chunk's type_id).
                     *entry_count = entry_count.saturating_add(1);
+                    if type_id_byte != 0 {
+                        type_ids.push(type_id_byte);
+                    }
                 }
             }
             RES_TABLE_TYPE_SPEC_TYPE
@@ -871,6 +880,32 @@ mod tests {
     fn production_oracle_agree_on_reserved_flags_crash() {
         let data = std::fs::read(format!(
             "{}/fuzz/crashes/parser_differential_arsc/58a644eb841fab2f",
+            env!("CARGO_MANIFEST_DIR"),
+        ));
+        let data = match data {
+            Ok(d) => d,
+            Err(_) => return, // crash seed not present locally; skip
+        };
+        let oracle_shape = naive_parse_arsc(&data);
+        let prod = crate::resources::ResourceTable::parse(&data);
+        match (&prod, &oracle_shape) {
+            (Ok(prod_table), Ok(oracle)) => {
+                let prod_shape = prod_table.to_shape();
+                assert_eq!(prod_shape, *oracle, "shapes must agree on crash repro");
+            }
+            _ => {} // both-err or prod-err: fine for this repro
+        }
+    }
+
+    /// Regression for the type_id_count divergence (crash 8f03…): a type
+    /// chunk that yields zero counted entries must contribute zero type_ids.
+    /// Production derives type_id_count from entry resource-ID type bytes, so
+    /// it reports 0; the oracle commits the chunk's header type_id per
+    /// counted entry rather than eagerly per chunk, so both agree.
+    #[test]
+    fn production_oracle_agree_on_type_id_count_crash() {
+        let data = std::fs::read(format!(
+            "{}/fuzz/crashes/parser_differential_arsc/8f03d4f5da2cf351",
             env!("CARGO_MANIFEST_DIR"),
         ));
         let data = match data {

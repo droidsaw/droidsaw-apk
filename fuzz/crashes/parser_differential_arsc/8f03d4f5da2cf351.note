@@ -1,0 +1,30 @@
+shape divergence (both-Ok, type_id_count mismatch): oracle reports a
+type_id from a RES_TABLE_TYPE chunk that produced zero counted entries.
+
+Repro:
+  cargo +nightly fuzz run parser_differential_arsc --sanitizer=none \
+    fuzz/crashes/parser_differential_arsc/8f03d4f5da2cf351
+
+Shape before fix:
+  production: ArscParseShape { entry_count: 0, package_count: 0,
+    type_id_count: 0, first_package_id: None }
+  oracle:     ArscParseShape { entry_count: 0, package_count: 0,
+    type_id_count: 1, first_package_id: None }
+
+The oracle shape is self-inconsistent: type_id_count: 1 with package_count: 0
+(a type id with no package). Production parsed zero entries (the lone package
+chunk was rejected: ARSC_TOTAL_SIZE_MISMATCH + ARSC_PACKAGE_COUNT_MISMATCH),
+so its entry-derived to_shape() reports 0 types — self-consistent and correct.
+
+Root cause: production resources.rs:663-686 derives type_id_count from the
+type byte of each parsed entry's resource ID ((id >> 16) & 0xff over
+self.entries), so a type chunk with zero counted entries contributes no
+type_id. The oracle pushed the type chunk's header type_id eagerly (per
+chunk), decoupled from whether any entry was counted — the same eager-vs-
+deferred bug the package_id path already avoids (pkg_id is committed only
+when >= 1 entry is counted).
+
+Fix: resources_oracle.rs — move the type_ids.push from the per-type-chunk
+header site to the per-counted-entry site (entry-gated), mirroring the
+deferred pkg_id commit. Oracle-only change; production resources.rs is
+unmodified.
