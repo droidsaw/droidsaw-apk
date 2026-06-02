@@ -471,6 +471,35 @@ mod tests {
         assert_eq!(sf.x_android_apk_signed.as_deref(), Some("2,3"));
     }
 
+    /// A folded `X-Android-APK-Signed` value (JAR continuation: a line break
+    /// + single leading space) is unfolded and trimmed by `parse`. The
+    /// captured value is therefore NOT a verbatim substring of the raw input,
+    /// but — since unfold/trim only delete bytes — it remains a substring once
+    /// ASCII whitespace is stripped from both sides. Documents why the
+    /// `fuzz_signing_sf` Invariant-5 verbatim-substring check was unsound and
+    /// is now a whitespace-stripped check.
+    #[test]
+    fn x_android_apk_signed_folded_value_unfolds_and_is_strip_derivable() {
+        let data = b"Signature-Version: 1.0\r\nX-Android-APK-Signed: ab\r\n cd\r\n\r\n";
+        let (sf, _) = parse(data);
+        let adv = sf
+            .x_android_apk_signed
+            .as_deref()
+            .expect("folded header captured");
+        // Continuation unfolded: "ab" + "cd" -> "abcd".
+        assert_eq!(adv, "abcd");
+        let text = std::str::from_utf8(data).unwrap();
+        // Verbatim-substring is FALSE (the raw bytes carry "ab\r\n cd")...
+        assert!(
+            !text.contains(adv),
+            "raw input must not contain the unfolded value verbatim"
+        );
+        // ...but the whitespace-stripped no-fabrication ratchet HOLDS.
+        let strip =
+            |s: &str| s.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>();
+        assert!(strip(text).contains(&strip(adv)));
+    }
+
     /// `sha-256-digest-manifest:` (lowercase) — also case-insensitive
     /// per the JAR spec. The digest bytes themselves are base64-decoded
     /// verbatim from the value.

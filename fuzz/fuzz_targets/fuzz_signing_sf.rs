@@ -65,23 +65,29 @@ fuzz_target!(|data: &[u8]| {
     let names2: Vec<&String> = sf2.entries.keys().collect();
     assert_eq!(names1, names2, "parse not deterministic");
 
-    // Invariant 5: x_android_apk_signed, when present, is a verbatim
-    // substring of the input (parser does not synthesize).
+    // Invariant 5: x_android_apk_signed, when present, is derived from the
+    // input — the parser does not synthesize header values.
     //
-    // Both the length bound and the containment check only hold for valid
-    // UTF-8 input. For non-UTF-8 input the parser operates on the
-    // `from_utf8_lossy` decode, which substitutes each invalid byte with a
-    // 3-byte U+FFFD — so the captured value can legitimately be longer than
-    // the raw bytes and is not a verbatim byte-substring of the input.
+    // The captured value is NOT a verbatim contiguous substring of the raw
+    // input: the parser unfolds JAR continuation lines (a "\n "/"\r\n "
+    // sequence joining a folded value) and trims the result. Both transforms
+    // only DELETE bytes, so the no-fabrication ratchet holds after ASCII
+    // whitespace is stripped from both sides. The length bound and the
+    // strip-substring check are asserted only for valid UTF-8 input; for
+    // non-UTF-8 the parser works on a `from_utf8_lossy` decode whose U+FFFD
+    // substitutions can make the value longer than and not a byte-substring
+    // of the raw input.
     if let Some(adv) = sf.x_android_apk_signed.as_deref() {
         if let Ok(text) = std::str::from_utf8(data) {
             assert!(
                 adv.len() <= data.len(),
                 "x_android_apk_signed value longer than input"
             );
+            let strip =
+                |s: &str| s.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>();
             assert!(
-                text.contains(adv),
-                "x_android_apk_signed value not a substring of UTF-8 input"
+                strip(text).contains(&strip(adv)),
+                "x_android_apk_signed value not derivable from UTF-8 input"
             );
         }
     }
