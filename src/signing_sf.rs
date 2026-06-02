@@ -4,7 +4,7 @@
 //! A `.SF` file is the middle link of the v1 signing chain. Its main
 //! attributes carry `SHA-256-Digest-Manifest:` — the SHA-256 of the
 //! whole `MANIFEST.MF` file — and `X-Android-APK-Signed:` (rollback
-//! indicator consumed by `apk-header-ratchet-sweep`). Its per-`Name:`
+//! indicator consumed by the v1 rollback-header detector). Its per-`Name:`
 //! stanzas carry `SHA-256-Digest:` — the SHA-256 of the corresponding
 //! `MANIFEST.MF` stanza bytes including the trailing blank line.
 //!
@@ -27,8 +27,9 @@ use std::collections::BTreeMap;
 /// Parsed `.SF` file (signature file).
 ///
 /// `sha256_digest_manifest` is the base64-decoded digest of the whole
-/// `MANIFEST.MF`; `x_android_apk_signed` is the verbatim string value
-/// (`"2"`, `"2,3"`, etc.) of the rollback header; `entries` are the
+/// `MANIFEST.MF`; `x_android_apk_signed` is the continuation-unfolded
+/// value (`"2"`, `"2,3"`, etc.) of the rollback header — de-folded per the
+/// JAR grammar, so not a raw byte-slice of the input; `entries` are the
 /// per-`Name:` stanzas with their declared digests.
 #[derive(Debug, Clone, Default)]
 pub struct SignatureFile {
@@ -36,8 +37,9 @@ pub struct SignatureFile {
     /// base64-decoded. `None` when the header is absent (legacy
     /// SHA-1-only signers) or the base64 is malformed.
     pub sha256_digest_manifest: Option<Vec<u8>>,
-    /// `X-Android-APK-Signed:` value from main attributes, verbatim
-    /// (e.g. `"2"`, `"2,3"`). Consumed by `apk-header-ratchet-sweep`.
+    /// `X-Android-APK-Signed:` value from main attributes,
+    /// continuation-unfolded per the JAR grammar (e.g. `"2"`, `"2,3"`).
+    /// Consumed by the v1 rollback-header detector.
     pub x_android_apk_signed: Option<String>,
     /// Per-`Name:` stanzas keyed by entry name.
     pub entries: BTreeMap<String, SignatureFileEntry>,
@@ -100,8 +102,8 @@ pub fn parse(bytes: &[u8]) -> (SignatureFile, bool) {
             // closes a rollback-detector bypass: an attacker who writes
             // `x-android-apk-signed: 2` (lowercase) gets past a
             // case-sensitive match while AOSP still reads the header.
-            // The value is not folded — it's surfaced verbatim in
-            // finding details.
+            // The value was continuation-unfolded upstream (JAR line-
+            // folding); it's surfaced in finding details.
             for line in stanza.split('\n') {
                 let line = line.trim_end_matches('\r');
                 let Some((k, v)) = line.split_once(':') else {

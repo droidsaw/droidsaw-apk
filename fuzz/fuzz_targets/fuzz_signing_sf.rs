@@ -26,11 +26,12 @@
 // Invariant 4 (idempotence of parse): parsing the same bytes twice
 // produces the same set of entry names (under BTreeMap iteration).
 //
-// Invariant 5 (header capture is verbatim and bounded): when
-// `x_android_apk_signed` is `Some(v)`, `v` is a verbatim slice of the
-// input (the parser does not synthesize). Length cannot exceed input
-// length; the substring check is the load-bearing ratchet against a
-// regression that fabricates header values.
+// Invariant 5 (header value is input-derived and bounded): when
+// `x_android_apk_signed` is `Some(v)`, the parser does not synthesize it,
+// but the value is continuation-unfolded (JAR line-folding), so it is NOT
+// a verbatim byte-slice of the input. Length cannot exceed input length;
+// the no-fabrication ratchet is the whitespace-stripped substring check
+// in the inline Invariant-5 note below.
 
 use droidsaw_apk::signing_sf::{parse, slice_manifest_mf_stanzas};
 use libfuzzer_sys::fuzz_target;
