@@ -1658,14 +1658,18 @@ impl Apk {
                     && !apk.meta_inf_versions.contains_key(&name)
                 {
                     let mut buf = Vec::new();
-                    if entry
+                    // Charge on the read-Err path too: a corrupted/truncated
+                    // deflate yields bytes up to the failure point, and bytes
+                    // decompressed cost CPU/memory regardless of clean
+                    // completion. Charging unconditionally closes the
+                    // malformed-entry archive-budget bypass.
+                    let read_failed = entry
                         .by_ref()
                         .take(VERSION_FILE_MAX)
                         .read_to_end(&mut buf)
-                        .is_ok()
-                        && !buf.is_empty()
-                    {
-                        budget.consume(buf.len() as u64)?;
+                        .is_err();
+                    budget.consume(buf.len() as u64)?;
+                    if !read_failed && !buf.is_empty() {
                         let (version, had_lossy) = match std::str::from_utf8(&buf) {
                             Ok(s) => (s.trim().to_owned(), false),
                             Err(_) => (String::from_utf8_lossy(&buf).trim().to_owned(), true),
@@ -1861,8 +1865,13 @@ impl Apk {
                     && name.ends_with(".jar")
                 {
                     let mut buf = Vec::new();
-                    if entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
-                        budget.consume(buf.len() as u64)?;
+                    // Charge on the read-Err path too (bytes decompressed before
+                    // a truncated-deflate error still cost CPU/memory) — closes
+                    // the malformed-entry archive-budget bypass.
+                    let read_failed =
+                        entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_err();
+                    budget.consume(buf.len() as u64)?;
+                    if !read_failed {
                         let jar_path = format!("{}:{}", apk_prefix, name);
                         if let Ok(metadata) =
                             crate::nested_jar_cataloger::extract_metadata(&jar_path, &buf)
@@ -1881,8 +1890,13 @@ impl Apk {
                 // properties.
                 if crate::ml_models::MlModelFormat::from_path(&name).is_some() {
                     let mut buf = Vec::new();
-                    if entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_ok() {
-                        budget.consume(buf.len() as u64)?;
+                    // Charge on the read-Err path too (bytes decompressed before
+                    // a truncated-deflate error still cost CPU/memory) — closes
+                    // the malformed-entry archive-budget bypass.
+                    let read_failed =
+                        entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buf).is_err();
+                    budget.consume(buf.len() as u64)?;
+                    if !read_failed {
                         let model_path = format!("{}:{}", apk_prefix, name);
                         if let Some(model) = crate::ml_models::extract(&model_path, &buf) {
                             apk.ml_models.push(model);
@@ -1922,13 +1936,17 @@ impl Apk {
                     if remaining >= size {
                         detected_runtimes.insert(Runtime::Cordova);
                         let mut buf = Vec::new();
-                        if entry
+                        // Charge on the read-Err path too (bytes decompressed
+                        // before a truncated-deflate error still cost
+                        // CPU/memory) — closes the malformed-entry archive-budget
+                        // bypass.
+                        let read_failed = entry
                             .by_ref()
                             .take(WEBVIEW_MAX_PER_FILE)
                             .read_to_end(&mut buf)
-                            .is_ok()
-                        {
-                            budget.consume(buf.len() as u64)?;
+                            .is_err();
+                        budget.consume(buf.len() as u64)?;
+                        if !read_failed {
                             apk.webview_assets
                                 .insert(format!("{}:{}", apk_prefix, name), buf);
                         }
@@ -1953,17 +1971,16 @@ impl Apk {
                     && size >= 1024
                 {
                     let mut buf = Vec::new();
-                    if entry
-                        .by_ref()
-                        .take(MAX_ENTRY_BYTES)
-                        .read_to_end(&mut buf)
-                        .is_ok()
-                    {
-                        // Charge regardless of the >=1024 filter so a
-                        // worst-case ~65k tiny entries can't dribble
-                        // ≤1023 bytes each past the archive-wide ceiling.
-                        budget.consume(buf.len() as u64)?;
-                    }
+                    // Charge regardless of read outcome AND of the >=1024 filter:
+                    // bytes decompressed before a truncated-deflate error still
+                    // cost CPU/memory (closing the malformed-entry budget
+                    // bypass), and a worst-case ~65k tiny entries must not
+                    // dribble <=1023 bytes each past the archive-wide ceiling.
+                    // `read_to_end` leaves the partial decompression in `buf` on
+                    // Err; it is still entropy-profiled below, so a truncated
+                    // high-entropy asset cannot evade the scan.
+                    let _read = entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buf);
+                    budget.consume(buf.len() as u64)?;
                     if buf.len() >= 1024 {
                         let profile = crate::entropy::entropy_profile(&buf);
                         if profile.overall > 7.8
@@ -4113,4 +4130,105 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod parse_multiple_budget_charge_on_err {
+    use super::Apk;
+
+    /// Build a single-entry APK whose data entry's deflate stream is corrupted
+    /// mid-decompression: `read_to_end` yields the bytes decompressed before the
+    /// corruption point, then returns Err (inflate error or CRC mismatch at
+    /// EOF). The local header's compressed-size field is filled by `ZipWriter`
+    /// over a seekable `File`, so the data offset is `30 + namelen + extralen`.
+    fn make_one_malformed_deflate_entry_apk(
+        dir: &std::path::Path,
+        name: &str,
+        body: &[u8],
+    ) -> std::path::PathBuf {
+        use std::io::Write as _;
+        let path = dir.join("malformed_one.apk");
+        let file = std::fs::File::create(&path).expect("create");
+        let mut zip = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(name, opts).expect("start entry");
+        zip.write_all(body).expect("write entry");
+        zip.finish().expect("finish");
+
+        let mut bytes = std::fs::read(&path).expect("read");
+        let mut corrupted = false;
+        if bytes.len() >= 30 && bytes[0..4] == *b"PK\x03\x04" {
+            let namelen = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+            let extralen = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+            let csize = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+            let data_start = 30 + namelen + extralen;
+            let corrupt_at = data_start + csize * 6 / 10;
+            if csize > 4 && corrupt_at < bytes.len() {
+                bytes[corrupt_at] ^= 0xFF;
+                corrupted = true;
+            }
+        }
+        assert!(corrupted, "entry deflate stream must be corrupted for the fixture to be valid");
+        std::fs::write(&path, &bytes).expect("write back");
+        path
+    }
+
+    /// A single malformed entry at `name` must charge its partial decompression
+    /// against the archive-wide budget on the read Err path. With the bug
+    /// present (the `consume` gated behind `.is_ok()`) the Err path skips the
+    /// charge, the budget never trips, and parse returns Ok — failing this
+    /// assertion. `budget` is sized below the entry's partial decompression.
+    fn assert_site_charges_on_err(name: &str, body: &[u8], budget: u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = make_one_malformed_deflate_entry_apk(dir.path(), name, body);
+        let result = Apk::parse_multiple_with_byte_budget(&[&path], budget);
+        let msg = result.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            msg.contains("archive-wide decompressed-bytes budget exceeded"),
+            "{name}: malformed-entry partial decompression must charge the archive budget on the \
+             read Err path; got {result:?} — an Ok result means the is_ok()-gated charge is bypassed"
+        );
+    }
+
+    /// Incompressible body: deflate stores it ~verbatim, so a mid-stream byte
+    /// flip survives to the CRC check at the entry's true EOF — `read_to_end`
+    /// errors there because the take-cap (MAX_ENTRY_BYTES) is far above the
+    /// body size, so the reader reaches EOF and runs the CRC check.
+    fn incompressible(len: usize) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn nested_jar_site_charges_partial_decompression_on_err() {
+        assert_site_charges_on_err("libs/x.jar", &incompressible(200_000), 4096);
+    }
+
+    #[test]
+    fn ml_model_site_charges_partial_decompression_on_err() {
+        assert_site_charges_on_err("assets/models/m.tflite", &incompressible(200_000), 4096);
+    }
+
+    #[test]
+    fn webview_asset_site_charges_partial_decompression_on_err() {
+        assert_site_charges_on_err("assets/www/app.js", &incompressible(200_000), 4096);
+    }
+
+    #[test]
+    fn high_entropy_asset_site_charges_partial_decompression_on_err() {
+        // Generic non-excluded asset (>= 1024 bytes) reaching the entropy
+        // profiler — take cap is MAX_ENTRY_BYTES (512 MiB).
+        assert_site_charges_on_err("assets/payload.unknown", &incompressible(200_000), 4096);
+    }
+
+    // The fourth is_ok()-gated site — META-INF/*.version at VERSION_FILE_MAX =
+    // 64 bytes — receives the same charge-on-Err fix for uniformity but is not
+    // budget-tested here. Its take-cap equals the 64-byte body size, so on the
+    // OK path the reader stops at the limit before the CRC check (no read error
+    // to exercise) and on a decode error the charged partial is at most 64 bytes
+    // (often empty when the huffman block breaks before its first output). The
+    // bypass is negligible by construction (<= 64 B/entry, vs 512 MiB / 32 MiB
+    // at the three tested sites), which carry the regression proof.
 }
