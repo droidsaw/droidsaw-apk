@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tempfile = "3"
+sha2 = "0.11.0"
 
 [dependencies.droidsaw-apk]
 path = ".."
@@ -31,6 +32,13 @@ bench = false
 [[bin]]
 name = "fuzz_signing_sf"
 path = "fuzz_targets/fuzz_signing_sf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_v1_sf_chain_audit"
+path = "fuzz_targets/fuzz_v1_sf_chain_audit.rs"
 test = false
 doc = false
 bench = false
