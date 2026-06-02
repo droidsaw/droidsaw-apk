@@ -59,6 +59,12 @@ mod security_audit;
 mod webview_audit;
 use classifier::*;
 
+/// Fuzz-only re-export of the `.SF` → `MANIFEST.MF` chain audit entrypoint
+/// (`fuzz_v1_sf_chain_audit` drives it). `#[doc(hidden)]` — not a stable
+/// public API.
+#[doc(hidden)]
+pub use signing_sf_audit::__fuzz_audit_v1_sf_chain;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;

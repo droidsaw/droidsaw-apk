@@ -52,6 +52,13 @@ enum Tamper {
     /// `\r\n` after a digest line). The per-stanza digest breaks; the
     /// whole-MF digest also breaks.
     SingleStanzaCorrupt,
+    /// MANIFEST.MF declares two entries but the `.SF` binds only the
+    /// first. The whole-MF `SHA-256-Digest-Manifest` is computed over
+    /// the full two-entry MANIFEST.MF (so chain link 1 passes); the
+    /// second stanza is present in the manifest but has no matching
+    /// `.SF` per-`Name:` declaration. Exercises the inverse-direction
+    /// `V1_MF_STANZA_MISSING_FROM_SF` check.
+    MfStanzaUnboundInSf,
 }
 
 fn synth_v1_apk_with_tamper(tamper: Tamper) -> anyhow::Result<Vec<u8>> {
@@ -60,8 +67,27 @@ fn synth_v1_apk_with_tamper(tamper: Tamper) -> anyhow::Result<Vec<u8>> {
     let cert_der = build_self_signed_cert_der(&sk)?;
 
     let dex = dex_minimal_header();
-    let entries: &[(&str, &[u8])] = &[("classes.dex", &dex)];
-    let (mut manifest_mf, cert_sf) = build_manifest_and_cert_sf(entries);
+    let dex2 = dex_minimal_header_modified();
+    // The ZIP entry list and the MANIFEST.MF/.SF builders share the same
+    // entry set in every case except `MfStanzaUnboundInSf`, where the
+    // manifest carries a second stanza the `.SF` deliberately omits.
+    let entries: Vec<(&str, &[u8])> = match tamper {
+        Tamper::MfStanzaUnboundInSf => {
+            vec![("classes.dex", &dex), ("classes2.dex", &dex2)]
+        }
+        _ => vec![("classes.dex", &dex)],
+    };
+    let (mut manifest_mf, mut cert_sf) = build_manifest_and_cert_sf(&entries);
+
+    if matches!(tamper, Tamper::MfStanzaUnboundInSf) {
+        // Rebuild the `.SF` so it binds only the FIRST entry while its
+        // `SHA-256-Digest-Manifest` still covers the full two-entry
+        // MANIFEST.MF. Chain link 1 (whole-MF digest) passes; the second
+        // manifest stanza is present but unbound in the `.SF` —
+        // exercising the inverse-direction missing-from-SF check.
+        let bound: Vec<(&str, &[u8])> = vec![("classes.dex", &dex)];
+        cert_sf = build_cert_sf_binding_subset(&manifest_mf, &entries, &bound);
+    }
 
     // Sign hash(*.SF) — canonical JAR-detached shape.
     let cert_sf_digest = Sha256::digest(cert_sf.as_bytes());
@@ -96,6 +122,10 @@ fn synth_v1_apk_with_tamper(tamper: Tamper) -> anyhow::Result<Vec<u8>> {
                 manifest_mf = s;
             }
         }
+        Tamper::MfStanzaUnboundInSf => {
+            // No MANIFEST.MF tamper: the asymmetry lives entirely in the
+            // `.SF` (rebuilt above to omit the second stanza's binding).
+        }
     }
 
     let mut out = Vec::new();
@@ -113,7 +143,7 @@ fn synth_v1_apk_with_tamper(tamper: Tamper) -> anyhow::Result<Vec<u8>> {
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             zw.write_all(bytes)?;
         }
-        for (name, bytes) in entries {
+        for (name, bytes) in &entries {
             zw.start_file(*name, opts)
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             zw.write_all(bytes)?;
@@ -184,6 +214,35 @@ fn single_stanza_corruption_emits_v1_sf_mismatch_findings() {
         ids.contains(&"V1_SF_MANIFEST_DIGEST_MISMATCH"),
         "single-stanza corruption changes the whole-MF SHA-256 too; got {ids:?}"
     );
+}
+
+#[test]
+fn mf_stanza_unbound_in_sf_emits_v1_mf_stanza_missing_from_sf() {
+    let bytes = synth_v1_apk_with_tamper(Tamper::MfStanzaUnboundInSf).expect("synth");
+    let (_p, apk) = write_and_parse(&bytes).expect("parse");
+    let findings = apk.audit_security_at(std::time::SystemTime::now());
+    let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+    // The second MANIFEST.MF stanza (classes2.dex) is present in the
+    // manifest but the .SF binds only classes.dex — the inverse-direction
+    // check must fire.
+    assert!(
+        ids.contains(&"V1_MF_STANZA_MISSING_FROM_SF"),
+        "MANIFEST.MF stanza un-bound in .SF MUST emit V1_MF_STANZA_MISSING_FROM_SF; got {ids:?}"
+    );
+    // The whole-MF digest is computed over the full two-entry manifest,
+    // so chain link 1 stays intact — this is the isolating signal that
+    // distinguishes the inverse check from the digest-mismatch path.
+    assert!(
+        !ids.contains(&"V1_SF_MANIFEST_DIGEST_MISMATCH"),
+        "whole-MF digest covers the full manifest; digest-mismatch must NOT fire; got {ids:?}"
+    );
+    // The finding is Critical, CWE-345.
+    let f = findings
+        .iter()
+        .find(|f| f.id == "V1_MF_STANZA_MISSING_FROM_SF")
+        .expect("finding present");
+    assert_eq!(f.severity, droidsaw_apk::manifest::Severity::Critical);
+    assert_eq!(f.cwe, Some(345));
 }
 
 /// Differential: drive `apksigner verify` on a real corpus APK with the
@@ -355,6 +414,44 @@ fn build_manifest_and_cert_sf(entries: &[(&str, &[u8])]) -> (String, String) {
         ));
     }
     (mf, sf)
+}
+
+/// Build a `.SF` whose `SHA-256-Digest-Manifest` covers the full
+/// `manifest_mf` (all `all_entries`), but whose per-`Name:` stanzas bind
+/// only the `bound` subset. The per-`Name:` SF digest is `SHA-256` of the
+/// corresponding MANIFEST.MF stanza bytes — recomputed here from
+/// `all_entries` so the bound entries' digests match exactly what the
+/// audit recomputes over the manifest stanza bytes.
+fn build_cert_sf_binding_subset(
+    manifest_mf: &str,
+    all_entries: &[(&str, &[u8])],
+    bound: &[(&str, &[u8])],
+) -> String {
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    let mf_digest = b64(&Sha256::digest(manifest_mf.as_bytes()));
+    let mut sf = format!(
+        "Signature-Version: 1.0\r\nCreated-By: droidsaw-fixture\r\nSHA-256-Digest-Manifest: {mf_digest}\r\n\r\n"
+    );
+    for (name, bytes) in bound {
+        // The MANIFEST.MF stanza for this entry is the exact byte block
+        // the manifest builder emitted: `Name: ...\r\nSHA-256-Digest:
+        // <b64(SHA-256(bytes))>\r\n\r\n`. The `.SF` per-Name digest is
+        // SHA-256 of that stanza.
+        debug_assert!(
+            all_entries.iter().any(|(n, _)| n == name),
+            "bound entry must be a subset of all_entries"
+        );
+        let stanza = format!(
+            "Name: {name}\r\nSHA-256-Digest: {}\r\n\r\n",
+            b64(&Sha256::digest(bytes))
+        );
+        sf.push_str(&format!(
+            "Name: {name}\r\nSHA-256-Digest: {}\r\n\r\n",
+            b64(&Sha256::digest(stanza.as_bytes()))
+        ));
+    }
+    sf
 }
 
 fn build_self_signed_cert_der(sk: &rsa::RsaPrivateKey) -> anyhow::Result<Vec<u8>> {
