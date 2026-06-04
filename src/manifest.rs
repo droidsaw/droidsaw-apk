@@ -1457,7 +1457,7 @@ impl Manifest {
                 continue;
             }
             let Some(perm) = c.permission.as_deref() else {
-                findings.push(Finding::new("EXPORTED_NO_PERMISSION", droidsaw_common::Layer::Apk, Severity::Medium, format!("{} {} is exported without permission guard", c.kind, c.name))
+                findings.push(Finding::new("EXPORTED_NO_PERMISSION", droidsaw_common::Layer::Apk, exported_no_perm_severity(c), format!("{} {} is exported without permission guard", c.kind, c.name))
                     .with_cwe(926));
                 continue;
             };
@@ -1625,6 +1625,126 @@ fn attr_value(el: &XmlElement, namespace: &str, name: &str) -> Option<String> {
 
 fn find_child<'a>(el: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
     el.child(name)
+}
+
+/// Actions declared `<protected-broadcast>` in AOSP
+/// `frameworks/base/core/res/AndroidManifest.xml`. Only the OS delivers
+/// these; a third-party app cannot forge them. A receiver whose every
+/// intent-filter action is on this list is not third-party-injectable.
+/// The list is conservative: an action absent here is treated as
+/// forgeable (over-reports at Medium, which is safe). It is the same
+/// class of AOSP encyclopedia data as `KNOWN_PERMISSIONS`.
+// Source: AOSP frameworks/base/core/res/AndroidManifest.xml <protected-broadcast>.
+static PROTECTED_BROADCAST_ACTIONS: &[&str] = &[
+    "android.intent.action.BOOT_COMPLETED",
+    "android.intent.action.LOCKED_BOOT_COMPLETED",
+    "android.intent.action.MY_PACKAGE_REPLACED",
+    "android.intent.action.MY_PACKAGE_SUSPENDED",
+    "android.intent.action.MY_PACKAGE_UNSUSPENDED",
+    "android.intent.action.PACKAGE_ADDED",
+    "android.intent.action.PACKAGE_REMOVED",
+    "android.intent.action.PACKAGE_REPLACED",
+    "android.intent.action.PACKAGE_CHANGED",
+    "android.intent.action.PACKAGE_RESTARTED",
+    "android.intent.action.PACKAGE_FULLY_REMOVED",
+    "android.intent.action.PACKAGE_DATA_CLEARED",
+    "android.intent.action.PACKAGE_FIRST_LAUNCH",
+    "android.intent.action.TIME_SET",
+    "android.intent.action.TIMEZONE_CHANGED",
+    "android.intent.action.TIME_TICK",
+    "android.intent.action.DATE_CHANGED",
+    "android.intent.action.LOCALE_CHANGED",
+    "android.intent.action.BATTERY_CHANGED",
+    "android.intent.action.BATTERY_LOW",
+    "android.intent.action.BATTERY_OKAY",
+    "android.intent.action.ACTION_POWER_CONNECTED",
+    "android.intent.action.ACTION_POWER_DISCONNECTED",
+    "android.intent.action.DEVICE_STORAGE_LOW",
+    "android.intent.action.DEVICE_STORAGE_OK",
+    "android.intent.action.SCREEN_ON",
+    "android.intent.action.SCREEN_OFF",
+    "android.intent.action.USER_PRESENT",
+    "android.intent.action.USER_ADDED",
+    "android.intent.action.USER_REMOVED",
+    "android.intent.action.USER_SWITCHED",
+    "android.intent.action.AIRPLANE_MODE",
+    "android.intent.action.ACTION_SHUTDOWN",
+    "android.intent.action.REBOOT",
+    "android.intent.action.MEDIA_MOUNTED",
+    "android.intent.action.MEDIA_UNMOUNTED",
+    "android.intent.action.MEDIA_EJECT",
+    "android.intent.action.MEDIA_REMOVED",
+    "android.intent.action.MEDIA_BAD_REMOVAL",
+    "android.net.conn.CONNECTIVITY_CHANGE",
+    "android.net.wifi.WIFI_STATE_CHANGED",
+    "android.net.wifi.STATE_CHANGE",
+    "android.net.wifi.SCAN_RESULTS",
+    "android.bluetooth.adapter.action.STATE_CHANGED",
+    "android.bluetooth.device.action.ACL_CONNECTED",
+    "android.bluetooth.device.action.ACL_DISCONNECTED",
+    "android.bluetooth.device.action.BOND_STATE_CHANGED",
+    "android.bluetooth.device.action.FOUND",
+    "android.appwidget.action.APPWIDGET_ENABLED",
+    "android.appwidget.action.APPWIDGET_DISABLED",
+    "android.appwidget.action.APPWIDGET_DELETED",
+    "android.intent.action.SIM_STATE_CHANGED",
+    "android.intent.action.PHONE_STATE",
+    "android.provider.Telephony.SMS_RECEIVED",
+    "android.provider.Telephony.SMS_DELIVER",
+    "android.app.action.DEVICE_ADMIN_ENABLED",
+];
+
+/// Severity for an exported, unguarded component, by kind + intent-filter
+/// reachability. A pure re-tier — every component still emits
+/// EXPORTED_NO_PERMISSION; only the severity reflects who can actually reach it.
+fn exported_no_perm_severity(c: &Component) -> Severity {
+    match c.kind {
+        // Exported content provider, no guard: any app reads/writes its
+        // authorities — the CWE-926 data-exposure primitive. Escalate.
+        ComponentKind::Provider => Severity::High,
+        // Bind/start reachable by any app; no defensible benign subclass.
+        ComponentKind::Service => Severity::Medium,
+        ComponentKind::Receiver => {
+            // Low ONLY if every action across every filter is an OS-protected
+            // broadcast (a third-party app cannot forge these — only the OS
+            // delivers them). A single non-protected action, or a filterless
+            // receiver (component-addressable), stays Medium (injectable).
+            let all_os_protected = !c.intent_filters.is_empty()
+                && c.intent_filters.iter().all(|f| {
+                    !f.actions.is_empty()
+                        && f.actions.iter().all(|a| {
+                            PROTECTED_BROADCAST_ACTIONS.contains(&a.as_str())
+                        })
+                });
+            if all_os_protected {
+                Severity::Low
+            } else {
+                Severity::Medium
+            }
+        }
+        ComponentKind::Activity => {
+            // Info ONLY for a pure deeplink/share entry: at least one
+            // VIEW+BROWSABLE filter (intentional public web entry) AND every
+            // filter is deeplink-shaped or actionless. A custom-action filter
+            // makes it injectable -> Medium (most-reachable filter wins).
+            let is_deeplink = |f: &IntentFilter| {
+                f.actions.iter().any(|a| a == "android.intent.action.VIEW")
+                    && f.categories
+                        .iter()
+                        .any(|cat| cat == "android.intent.category.BROWSABLE")
+            };
+            let has_deeplink = c.intent_filters.iter().any(&is_deeplink);
+            let all_deeplink_or_empty = c
+                .intent_filters
+                .iter()
+                .all(|f| f.actions.is_empty() || is_deeplink(f));
+            if has_deeplink && all_deeplink_or_empty {
+                Severity::Info
+            } else {
+                Severity::Medium
+            }
+        }
+    }
 }
 
 /// B.9 — recognize `<application>/<meta-data>` names that carry API
@@ -2351,5 +2471,97 @@ mod protection_level_parse_tests {
         for (input, want) in cases {
             assert_eq!(ProtectionLevel::parse(input), want, "parse({input:?})");
         }
+    }
+}
+
+#[cfg(test)]
+mod protected_broadcast_actions_tests {
+    //! Membership pins for `PROTECTED_BROADCAST_ACTIONS` — the AOSP
+    //! `<protected-broadcast>` set that demotes an exported, unguarded
+    //! receiver to `Severity::Low` (only the OS can deliver them).
+    //!
+    //! Mirrors the `system_perms_classify_as_unreachable` precedent in
+    //! `permissions.rs`: a few representative OS-protected actions must be
+    //! present, and a known forgeable app/SDK broadcast
+    //! (`com.android.vending.INSTALL_REFERRER`) must be absent — including
+    //! it would mis-tier a real injectable receiver to Low (a hide).
+    use super::*;
+
+    #[test]
+    fn representative_actions_are_protected() {
+        let must_contain = [
+            "android.intent.action.BOOT_COMPLETED",
+            "android.intent.action.LOCKED_BOOT_COMPLETED",
+            "android.intent.action.PACKAGE_ADDED",
+            "android.intent.action.PACKAGE_REPLACED",
+            "android.intent.action.TIMEZONE_CHANGED",
+            "android.intent.action.USER_PRESENT",
+            "android.provider.Telephony.SMS_RECEIVED",
+            "android.app.action.DEVICE_ADMIN_ENABLED",
+        ];
+        for a in must_contain {
+            assert!(
+                PROTECTED_BROADCAST_ACTIONS.contains(&a),
+                "{a} expected in PROTECTED_BROADCAST_ACTIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn forgeable_action_is_not_protected() {
+        // None of these are AOSP <protected-broadcast> actions, so any
+        // third-party app can forge them. Including one in
+        // PROTECTED_BROADCAST_ACTIONS would demote an injectable receiver to
+        // Low (a hide):
+        //   - INSTALL_REFERRER is sent by the Play Store app.
+        //   - MEDIA_SCANNER_STARTED/FINISHED are app-sendable media-scan
+        //     broadcasts.
+        //   - APPWIDGET_UPDATE (the base action) is not protected; only
+        //     APPWIDGET_UPDATE_OPTIONS is.
+        let must_not_contain = [
+            "com.android.vending.INSTALL_REFERRER",
+            "android.intent.action.MEDIA_SCANNER_STARTED",
+            "android.intent.action.MEDIA_SCANNER_FINISHED",
+            "android.appwidget.action.APPWIDGET_UPDATE",
+        ];
+        for a in must_not_contain {
+            assert!(
+                !PROTECTED_BROADCAST_ACTIONS.contains(&a),
+                "{a} must NOT be in PROTECTED_BROADCAST_ACTIONS — it is a \
+                 forgeable broadcast a third-party app can send"
+            );
+        }
+    }
+
+    #[test]
+    fn appwidget_update_receiver_tiers_medium_not_low() {
+        // An exported receiver whose only filter action is APPWIDGET_UPDATE
+        // is reachable by any app (the action is not protected), so it must
+        // stay Medium — not demote to Low. End-to-end pin for the fix.
+        let c = Component {
+            kind: ComponentKind::Receiver,
+            name: ".WidgetReceiver".to_string(),
+            exported: Some(true),
+            intent_filters: vec![IntentFilter {
+                actions: vec!["android.appwidget.action.APPWIDGET_UPDATE".to_string()],
+                ..IntentFilter::default()
+            }],
+            ..Component::default()
+        };
+        assert_eq!(exported_no_perm_severity(&c), Severity::Medium);
+
+        // Control: a receiver gated solely on a genuinely protected action
+        // (BOOT_COMPLETED) still demotes to Low.
+        let protected = Component {
+            kind: ComponentKind::Receiver,
+            name: ".BootReceiver".to_string(),
+            exported: Some(true),
+            intent_filters: vec![IntentFilter {
+                actions: vec!["android.intent.action.BOOT_COMPLETED".to_string()],
+                ..IntentFilter::default()
+            }],
+            ..Component::default()
+        };
+        assert_eq!(exported_no_perm_severity(&protected), Severity::Low);
     }
 }
