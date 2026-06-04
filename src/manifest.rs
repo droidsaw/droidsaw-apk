@@ -1509,9 +1509,12 @@ impl Manifest {
             }
         }
 
-        // Permission entailment: components guarded by app-declared normal permissions
-        // are effectively unprotected since any app can request normal permissions.
-        for c in &self.components {
+        // Permission entailment: exported components guarded by app-declared
+        // normal permissions are effectively unprotected since any app can
+        // request normal permissions. Non-exported components are unreachable
+        // by other apps, so the "any app can obtain its guard" exposure claim
+        // does not apply to them.
+        for c in self.exported_components() {
             if let Some(ref guard) = c.permission
                 && let Some(decl) = self.declared_permissions.iter().find(|d| d.name == *guard)
                 && decl.level.is_weak()

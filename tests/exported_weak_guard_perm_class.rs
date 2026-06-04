@@ -22,7 +22,9 @@
 //! (`src/apk.rs:1544`), so the gate is load-bearing without the AXML
 //! overhead.
 
-use droidsaw_apk::manifest::{Component, ComponentKind, Manifest};
+use droidsaw_apk::manifest::{
+    Component, ComponentKind, DeclaredPermission, Manifest, ProtectionLevel,
+};
 
 /// Permission names added to `KNOWN_PERMISSIONS`. All must classify as
 /// third-party-unreachable
@@ -147,6 +149,61 @@ fn manage_accounts_emits_user_grantable_on_sdk23_plus() {
             .iter()
             .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains("MANAGE_ACCOUNTS")),
         "EXPORTED_WEAK_GUARD must not fire for MANAGE_ACCOUNTS (Dangerous, not Normal)",
+    );
+}
+
+/// Build a manifest with one component guarded by an app-declared
+/// Normal-protection permission. `exported` controls whether that
+/// component is reachable by other apps.
+fn manifest_with_declared_normal_guard(exported: bool) -> Manifest {
+    let guard = "com.example.test.permission.PRIVATE";
+    let mut m = Manifest {
+        package: "com.example.test".into(),
+        target_sdk_int: 34,
+        ..Default::default()
+    };
+    m.declared_permissions.push(DeclaredPermission {
+        name: guard.to_string(),
+        protection_level: "normal".to_string(),
+        level: ProtectionLevel::Normal,
+    });
+    m.components.push(Component {
+        kind: ComponentKind::Service,
+        name: "com.example.test.GuardedService".into(),
+        // exported: Some(false) for the non-exported case; Some(true) for
+        // the positive control. No intent-filter, so the None default
+        // would also classify as non-exported on SDK 34.
+        exported: Some(exported),
+        permission: Some(guard.to_string()),
+        ..Default::default()
+    });
+    m
+}
+
+#[test]
+fn weak_permission_guard_skips_non_exported_component() {
+    // A non-exported component is unreachable by other apps, so the
+    // "any app can obtain its guard" claim is a false exposure — no
+    // WEAK_PERMISSION_GUARD must fire.
+    let m = manifest_with_declared_normal_guard(false);
+    let findings = m.security_findings();
+    assert!(
+        !findings.iter().any(|f| f.id == "WEAK_PERMISSION_GUARD"),
+        "WEAK_PERMISSION_GUARD fired on a non-exported component: {findings:?}",
+    );
+}
+
+#[test]
+fn weak_permission_guard_fires_on_exported_component() {
+    // Positive control: the same declared-Normal guard on an EXPORTED
+    // component is a real exposure and must still surface
+    // WEAK_PERMISSION_GUARD.
+    let m = manifest_with_declared_normal_guard(true);
+    let findings = m.security_findings();
+    assert!(
+        findings.iter().any(|f| f.id == "WEAK_PERMISSION_GUARD"
+            && f.detail.contains("com.example.test.permission.PRIVATE")),
+        "WEAK_PERMISSION_GUARD did not fire on an exported component: {findings:?}",
     );
 }
 
