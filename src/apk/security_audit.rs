@@ -804,6 +804,48 @@ impl super::Apk {
             dex_crypto_strings.insert(target, strings);
         }
 
+        // Step 1c: Per-class loader attribution for the cipher-bearing pool
+        // strings. A cipher string can sit in a JCA provider's registry value
+        // and never be loaded by app code; resolving which classes load it via
+        // `const-string` separates the provider's registry value from real app
+        // usage — the signal the string shape alone cannot see. Built lazily:
+        // only for DEX targets whose `dex_crypto_strings` entry is non-empty,
+        // so the xref walk stays off DEX buffers with no crypto match. Map:
+        // dex target → (cipher string → loader class descriptors). Parse or
+        // xref-build failure yields no entry for that target — the locality
+        // verifier then keeps the match (biases toward not suppressing).
+        let app_package: Option<String> = self.decode_manifest().map(|m| m.package);
+        let mut dex_crypto_loaders: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, Vec<String>>,
+        > = std::collections::BTreeMap::new();
+        for dex in &self.dex {
+            let target = format!("dex:{}", dex.name);
+            let Some(crypto_strings) = dex_crypto_strings.get(&target) else {
+                continue;
+            };
+            if crypto_strings.is_empty() {
+                continue;
+            }
+            let Ok(df) = droidsaw_dex::parser::DexFile::parse(&dex.data, None) else {
+                continue;
+            };
+            let Ok(xrefs) = droidsaw_dex::xrefs::Xrefs::build(&df, &dex.data) else {
+                continue;
+            };
+            let mut loaders: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for s in crypto_strings {
+                let classes: Vec<String> = xrefs
+                    .string_to_methods
+                    .get(s)
+                    .map(|mks| mks.iter().map(|m| m.class.to_string()).collect())
+                    .unwrap_or_default();
+                loaders.insert(s.clone(), classes);
+            }
+            dex_crypto_loaders.insert(target, loaders);
+        }
+
         // Step 2: YARA scan. The optional Finding surfaces cumulative
         // matched-data overflow (defense-in-depth against rule-flood
         // amplification). `yara_skip_assets` filters caller-named asset
@@ -863,6 +905,8 @@ impl super::Apk {
             &verifier_table,
             &dex_namespaces,
             &dex_crypto_strings,
+            &dex_crypto_loaders,
+            app_package.as_deref(),
         );
 
         // Steps 4+5: Group by (rule, coalesce-key), pick the most-severe

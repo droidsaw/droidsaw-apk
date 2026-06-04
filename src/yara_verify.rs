@@ -75,6 +75,19 @@ pub struct VerifierInput<'a> {
     /// targeted DEX string-pool lookup, because a YARA match carries only the
     /// matched pattern bytes, not the enclosing pool string.
     pub crypto_strings: &'a [String],
+    /// Cipher-string → loader class descriptors for the match's DEX target.
+    /// Each key is a cipher-bearing pool string; each value is the set of DEX
+    /// class descriptors whose methods load that string via `const-string`.
+    /// Built from the DEX xref string→methods relation. Empty for non-DEX
+    /// targets and for DEX targets whose xref build failed or produced no
+    /// loaders. Used by `verify_crypto_locality` to separate a provider's
+    /// registry value from real app usage.
+    pub crypto_loaders: &'a std::collections::BTreeMap<String, Vec<String>>,
+    /// The application package id from the manifest, or `None` when the
+    /// manifest is absent or failed to parse. `None` makes the locality
+    /// classifier keep the match (it cannot decide first-party without a
+    /// package root).
+    pub app_package: Option<&'a str>,
 }
 
 /// Verdict returned by a verifier callback.
@@ -173,6 +186,12 @@ impl VerifierTable {
 /// The `crypto_strings_by_target` map provides the cipher-bearing pool strings
 /// for each DEX target (keyed by `m.target`). Targets with no entry — including
 /// every non-DEX target — resolve to an empty slice.
+///
+/// The `crypto_loaders_by_target` map provides the per-DEX cipher-string →
+/// loader-class-descriptor relation (keyed by `m.target`). Targets with no
+/// entry — including every non-DEX target — resolve to an empty map. The
+/// `app_package` is the manifest package id (or `None`), threaded into every
+/// `VerifierInput` so the locality classifier can decide first-party.
 pub fn apply_verifiers<'a>(
     matches: impl IntoIterator<Item = &'a YaraMatch>,
     table: &VerifierTable,
@@ -181,10 +200,18 @@ pub fn apply_verifiers<'a>(
         std::collections::BTreeSet<LibraryNamespace>,
     >,
     crypto_strings_by_target: &std::collections::BTreeMap<String, Vec<String>>,
+    crypto_loaders_by_target: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, Vec<String>>,
+    >,
+    app_package: Option<&str>,
 ) -> Vec<AnnotatedMatch> {
     static EMPTY_NS: std::sync::OnceLock<std::collections::BTreeSet<LibraryNamespace>> =
         std::sync::OnceLock::new();
     let empty_ns = EMPTY_NS.get_or_init(std::collections::BTreeSet::new);
+    static EMPTY_LOADERS: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    let empty_loaders = EMPTY_LOADERS.get_or_init(std::collections::BTreeMap::new);
 
     let mut out = Vec::new();
     for m in matches {
@@ -200,10 +227,15 @@ pub fn apply_verifiers<'a>(
             .get(&m.target)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let crypto_loaders = crypto_loaders_by_target
+            .get(&m.target)
+            .unwrap_or(empty_loaders);
         let input = VerifierInput {
             m,
             namespaces,
             crypto_strings,
+            crypto_loaders,
+            app_package,
         };
         let verdict = verifier(&input);
         match &verdict {
@@ -342,6 +374,106 @@ fn verify_crypto_registration(
     }
 }
 
+// ── Per-class locality (first-party vs library/framework) ───────────────────
+
+/// True when `class` (a DEX type descriptor such as `Lcom/foo/app/Crypto;`)
+/// is rooted under the application package's first three path segments.
+///
+/// The package root is the manifest package id's first three dot-segments
+/// joined with `/` (e.g. `com.foo.app.feature` → `com/foo/app`). A descriptor
+/// is first-party when, after stripping a leading array marker `[`, it begins
+/// with `L<root>/` — the trailing slash prevents a sibling package such as
+/// `com.foo.appstore` from matching the `com.foo.app` root. An empty package
+/// or empty root yields `false` (cannot classify).
+fn class_is_first_party(class: &str, pkg: &str) -> bool {
+    if pkg.is_empty() {
+        return false;
+    }
+    let root = pkg.split('.').take(3).collect::<Vec<_>>().join("/");
+    if root.is_empty() {
+        return false;
+    }
+    class
+        .trim_start_matches('[')
+        .starts_with(&format!("L{root}/"))
+}
+
+/// True when `class` (a DEX type descriptor) has the shape an R8/ProGuard
+/// repackage produces: a short package segment (≤2 chars) among the first two,
+/// e.g. `La/b/C;`, `Lx/Y;`, or a `-repackageclasses 'com.x'` form `Lcom/x/A;`.
+///
+/// The leading `L` and any array `[` markers are stripped, the descriptor is
+/// split on `/`, and the final segment (the class name) is dropped. Of the
+/// first up-to-two package segments, the predicate returns true when ANY is
+/// non-empty and ≤2 chars. Using ANY (not ALL) catches the repackage form whose
+/// first segment is a real-length domain prefix (`com`/`org`/…) but whose second
+/// segment is a single renamed char (`Lcom/x/`). The bias is toward classifying
+/// uncertain shapes as obfuscated, which keeps the match (does not suppress).
+/// A descriptor with no package segments (a bare class name) is not obfuscated.
+fn class_is_obfuscated(class: &str) -> bool {
+    let stripped = class.trim_start_matches(['[', 'L']);
+    let mut segments: Vec<&str> = stripped.split('/').collect();
+    // Drop the class name (last segment); what remains are package segments.
+    segments.pop();
+    let pkg_segments: Vec<&str> = segments.into_iter().take(2).collect();
+    if pkg_segments.is_empty() {
+        return false;
+    }
+    pkg_segments
+        .iter()
+        .any(|seg| !seg.is_empty() && seg.len() <= 2)
+}
+
+/// Second crypto-downgrade path: per-class first-party-vs-library attribution.
+///
+/// `patterns` are the cipher substrings for one rule (case-insensitive).
+/// Resolves which classes load the rule's cipher strings via the DEX xref
+/// relation in `input.crypto_loaders`, then downgrades to Info only when every
+/// loader is clearly library / framework / third-party code (non-first-party
+/// AND non-obfuscated). Bias-to-keep on everything else:
+///
+/// - `app_package` absent or empty → `None` (cannot classify a first-party root
+///   → keep; a blank manifest `package` attribute parses to an empty string);
+/// - no loaders for any matching cipher string → `None` (no xref evidence → keep);
+/// - any loader is first-party OR obfuscated-shaped → `None` (keep);
+/// - otherwise (all loaders are non-first-party, non-obfuscated) →
+///   `Some(Downgrade { to: Info })`.
+///
+/// The loader set comes from `const-string` xrefs only. App code that builds a
+/// cipher name at runtime (e.g. `StringBuilder`) leaves no const-string load, so
+/// its class may be absent from the loader set; if a co-located library also
+/// loads the literal, the match can downgrade. The Info floor preserves it.
+fn verify_crypto_locality(input: &VerifierInput<'_>, patterns: &[&str]) -> Option<VerifierVerdict> {
+    let pkg = input.app_package?;
+    if pkg.is_empty() {
+        return None;
+    }
+    let mut loaders: Vec<&String> = Vec::new();
+    for (s, classes) in input.crypto_loaders {
+        let lower = s.to_ascii_lowercase();
+        if patterns
+            .iter()
+            .any(|p| lower.contains(&p.to_ascii_lowercase()))
+        {
+            loaders.extend(classes.iter());
+        }
+    }
+    if loaders.is_empty() {
+        return None;
+    }
+    let keep = loaders
+        .iter()
+        .any(|c| class_is_first_party(c, pkg) || class_is_obfuscated(c));
+    if keep {
+        None
+    } else {
+        Some(VerifierVerdict::Downgrade {
+            reason: "every class loading the cipher string is library / framework / third-party code, not app code",
+            to: droidsaw_common::Severity::Info,
+        })
+    }
+}
+
 // ── Verifier implementations ──────────────────────────────────────────────────
 
 /// Verifier for `aes_ecb_mode`.
@@ -373,7 +505,9 @@ pub fn verify_aes_ecb_mode(input: &VerifierInput<'_>) -> VerifierVerdict {
             to: droidsaw_common::Severity::Info,
         };
     }
-    verify_crypto_registration(input, AES_ECB_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+    verify_crypto_registration(input, AES_ECB_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, AES_ECB_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
 }
 
 /// Cipher substrings for the `aes_ecb_mode` rule (mirror `rules/crypto.yar`).
@@ -400,7 +534,9 @@ const DES_PATTERNS: &[&str] = &["DES/ECB", "DES/CBC", "DESede"];
 /// pool string for the match's DEX target is a JCA registration/class-name/
 /// denylist string rather than a `Cipher.getInstance()` transform.
 pub fn verify_rsa_no_padding(input: &VerifierInput<'_>) -> VerifierVerdict {
-    verify_crypto_registration(input, RSA_NO_PADDING_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+    verify_crypto_registration(input, RSA_NO_PADDING_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, RSA_NO_PADDING_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
 }
 
 /// Verifier for `rc4_rc2_weak_cipher`. Downgrades to Info when every
@@ -408,14 +544,18 @@ pub fn verify_rsa_no_padding(input: &VerifierInput<'_>) -> VerifierVerdict {
 /// registration/class-name/denylist string rather than a
 /// `Cipher.getInstance()` transform.
 pub fn verify_rc4_rc2_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
-    verify_crypto_registration(input, RC4_RC2_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+    verify_crypto_registration(input, RC4_RC2_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, RC4_RC2_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
 }
 
 /// Verifier for `des_weak_cipher`. Downgrades to Info when every cipher-bearing
 /// pool string for the match's DEX target is a JCA registration/class-name/
 /// denylist string rather than a `Cipher.getInstance()` transform.
 pub fn verify_des_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
-    verify_crypto_registration(input, DES_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+    verify_crypto_registration(input, DES_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, DES_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
 }
 
 /// Verifier for `openai_api_key`.
@@ -613,6 +753,15 @@ mod tests {
         std::collections::BTreeMap::new()
     }
 
+    fn empty_loaders() -> std::collections::BTreeMap<String, Vec<String>> {
+        std::collections::BTreeMap::new()
+    }
+
+    fn empty_loaders_map(
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>> {
+        std::collections::BTreeMap::new()
+    }
+
     /// Build a `VerifierInput` with the given crypto pool strings and no
     /// namespaces, for the crypto-context predicate/verifier tests.
     fn crypto_input<'a>(
@@ -620,10 +769,14 @@ mod tests {
         ns: &'a std::collections::BTreeSet<LibraryNamespace>,
         crypto_strings: &'a [String],
     ) -> VerifierInput<'a> {
+        static EMPTY: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> =
+            std::sync::OnceLock::new();
         VerifierInput {
             m,
             namespaces: ns,
             crypto_strings,
+            crypto_loaders: EMPTY.get_or_init(std::collections::BTreeMap::new),
+            app_package: None,
         }
     }
 
@@ -640,7 +793,14 @@ mod tests {
     fn aes_ecb_mode_bouncycastle_downgrades_to_info() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
         let ns = with_bc();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aes_ecb_mode(&input);
         matches!(
             verdict,
@@ -656,7 +816,14 @@ mod tests {
     fn aes_ecb_mode_no_bouncycastle_confirms() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aes_ecb_mode(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -676,7 +843,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -699,7 +873,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -724,7 +905,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -749,7 +937,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -773,7 +968,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -789,7 +991,14 @@ mod tests {
             vec![],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Dismiss { .. }));
     }
@@ -806,7 +1015,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(
             verdict,
@@ -830,7 +1046,14 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -852,7 +1075,14 @@ mod tests {
         );
         let mut ns = std::collections::BTreeSet::new();
         ns.insert(LibraryNamespace::AwsSdkJavaV2);
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(
@@ -880,7 +1110,14 @@ mod tests {
         );
         let mut ns = std::collections::BTreeSet::new();
         ns.insert(LibraryNamespace::AwsSdkJavaV1);
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(
@@ -907,7 +1144,14 @@ mod tests {
         );
         // BouncyCastle namespace present but NOT AwsSdk — should not suppress.
         let ns = with_bc();
-        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
+        let loaders = empty_loaders();
+        let input = VerifierInput {
+            m: &m,
+            namespaces: &ns,
+            crypto_strings: &[],
+            crypto_loaders: &loaders,
+            app_package: None,
+        };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(verdict, VerifierVerdict::Confirm),
@@ -923,7 +1167,14 @@ mod tests {
         let table = VerifierTable::empty();
         let m = make_match("some_other_rule", "dex:classes.dex", vec![]);
         let ns_map = std::collections::BTreeMap::new();
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
+        let out = apply_verifiers(
+            std::slice::from_ref(&m),
+            &table,
+            &ns_map,
+            &empty_cs(),
+            &empty_loaders_map(),
+            None,
+        );
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0].verdict, VerifierVerdict::Confirm));
     }
@@ -939,7 +1190,14 @@ mod tests {
             vec![("$key".to_string(), b"AKIAIOSFODNN7EXAMPLE".to_vec())],
         );
         let ns_map = std::collections::BTreeMap::new();
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
+        let out = apply_verifiers(
+            std::slice::from_ref(&m),
+            &table,
+            &ns_map,
+            &empty_cs(),
+            &empty_loaders_map(),
+            None,
+        );
         assert!(out.is_empty(), "dismissed match must be dropped");
     }
 
@@ -956,7 +1214,14 @@ mod tests {
         > = std::collections::BTreeMap::new();
         ns_map.insert("dex:classes.dex".to_string(), with_bc());
 
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
+        let out = apply_verifiers(
+            std::slice::from_ref(&m),
+            &table,
+            &ns_map,
+            &empty_cs(),
+            &empty_loaders_map(),
+            None,
+        );
         assert_eq!(out.len(), 1);
         assert!(matches!(
             out[0].verdict,
@@ -1172,6 +1437,194 @@ mod tests {
                 to: droidsaw_common::Severity::Info,
                 ..
             }
+        ));
+    }
+
+    // ── per-class locality predicates ─────────────────────────────────────
+
+    /// A class rooted under the app package's first three segments is
+    /// first-party; a sibling package sharing a prefix and a library package
+    /// are not.
+    #[test]
+    fn class_is_first_party_root_and_sibling_guard() {
+        assert!(class_is_first_party("Lcom/foo/app/Crypto;", "com.foo.app"));
+        // Sibling package `com.foo.appstore` must not match the `com.foo.app`
+        // root — the trailing-slash guard rejects it.
+        assert!(!class_is_first_party("Lcom/foo/appstore/X;", "com.foo.app"));
+        // A library namespace is never first-party.
+        assert!(!class_is_first_party("Lorg/bouncycastle/X;", "com.foo.app"));
+        // Empty package id cannot classify a root.
+        assert!(!class_is_first_party("Lcom/foo/app/Crypto;", ""));
+    }
+
+    /// R8-repackaged short-segment descriptors are obfuscated; full library
+    /// and app descriptors are not.
+    #[test]
+    fn class_is_obfuscated_short_segments() {
+        assert!(class_is_obfuscated("La/b/C;"));
+        assert!(class_is_obfuscated("Lx/Y;"));
+        // `-repackageclasses 'com.x'` form: real-length first segment, renamed
+        // single-char second segment — caught by the ANY rule.
+        assert!(class_is_obfuscated("Lcom/x/A;"));
+        assert!(!class_is_obfuscated("Lcom/foo/Bar;"));
+        assert!(!class_is_obfuscated("Lorg/bouncycastle/crypto/X;"));
+    }
+
+    /// Build a `VerifierInput` whose locality fields carry the given loaders
+    /// and package; no namespaces, no registration pool strings.
+    fn locality_input<'a>(
+        m: &'a YaraMatch,
+        ns: &'a std::collections::BTreeSet<LibraryNamespace>,
+        loaders: &'a std::collections::BTreeMap<String, Vec<String>>,
+        pkg: Option<&'a str>,
+    ) -> VerifierInput<'a> {
+        VerifierInput {
+            m,
+            namespaces: ns,
+            crypto_strings: &[],
+            crypto_loaders: loaders,
+            app_package: pkg,
+        }
+    }
+
+    /// All loaders library/framework/third-party → Downgrade to Info.
+    #[test]
+    fn verify_crypto_locality_all_library_downgrades() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/DESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(matches!(
+            verify_crypto_locality(&input, DES_PATTERNS),
+            Some(VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            })
+        ));
+    }
+
+    /// Any first-party loader → keep (None).
+    #[test]
+    fn verify_crypto_locality_first_party_loader_keeps() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec![
+                "Lorg/bouncycastle/crypto/engines/DESEngine;".to_string(),
+                "Lcom/foo/app/Crypto;".to_string(),
+            ],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(verify_crypto_locality(&input, DES_PATTERNS).is_none());
+    }
+
+    /// Any obfuscated loader → keep (None).
+    #[test]
+    fn verify_crypto_locality_obfuscated_loader_keeps() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec![
+                "Lorg/bouncycastle/crypto/engines/DESEngine;".to_string(),
+                "La/b/c;".to_string(),
+            ],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(verify_crypto_locality(&input, DES_PATTERNS).is_none());
+    }
+
+    /// No loaders for any matching cipher string → keep (None).
+    #[test]
+    fn verify_crypto_locality_empty_loaders_keeps() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let loaders = empty_loaders();
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(verify_crypto_locality(&input, DES_PATTERNS).is_none());
+    }
+
+    /// Absent app package → keep (None); cannot classify a first-party root.
+    #[test]
+    fn verify_crypto_locality_no_package_keeps() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/DESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, None);
+        assert!(verify_crypto_locality(&input, DES_PATTERNS).is_none());
+    }
+
+    /// Blank app package (`Some("")`, from a manifest with no/empty `package`
+    /// attribute) → keep (None); an empty root cannot classify first-party, so
+    /// downgrading would hide a default-package app's own crypto.
+    #[test]
+    fn verify_crypto_locality_blank_package_keeps() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/DESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some(""));
+        assert!(
+            verify_crypto_locality(&input, DES_PATTERNS).is_none(),
+            "blank package cannot classify a first-party root; bias-to-keep must apply"
+        );
+    }
+
+    // ── compose: locality path through the des verifier ───────────────────
+
+    /// A des match whose loaders are all library code routes through the
+    /// locality path (no registration pool strings) and downgrades to Info.
+    #[test]
+    fn verify_des_weak_cipher_locality_all_library_downgrades() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/DESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(matches!(
+            verify_des_weak_cipher(&input),
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            }
+        ));
+    }
+
+    /// A des match whose loaders include first-party code is confirmed (the
+    /// locality path keeps it, no registration evidence to downgrade).
+    #[test]
+    fn verify_des_weak_cipher_locality_first_party_confirms() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "DESede".to_string(),
+            vec![
+                "Lorg/bouncycastle/crypto/engines/DESEngine;".to_string(),
+                "Lcom/foo/app/Crypto;".to_string(),
+            ],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        assert!(matches!(
+            verify_des_weak_cipher(&input),
+            VerifierVerdict::Confirm
         ));
     }
 }
