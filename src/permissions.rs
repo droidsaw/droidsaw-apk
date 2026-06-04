@@ -545,6 +545,54 @@ static KNOWN_PERMISSIONS: &[PermissionInfo] = &[
         protection: PermProtection::SystemOrSignature,
         runtime_since_sdk: 0,
     },
+    // Cluster C — exported-component signature guards (EXPORTED_WEAK_GUARD FP fix).
+    // Platform permissions used by AndroidX/system components to guard
+    // exported receivers; missing protection levels made classify() default
+    // them to Normal, so EXPORTED_WEAK_GUARD reported system-locked guards
+    // as "any app can obtain".
+    PermissionInfo {
+        // AOSP API 34: protectionLevel="signature|privileged|development".
+        // 'development' = adb shell pm grant only, not app-installable;
+        // AndroidX ProfileInstaller/WorkManager receivers guard with it so
+        // only shell/system can trigger them.
+        name: "android.permission.DUMP",
+        group: "",
+        protection: PermProtection::SystemOrSignature,
+        runtime_since_sdk: 0,
+    },
+    PermissionInfo {
+        // AOSP API 34: protectionLevel="signature|installer".
+        // Multi-user, system/installer only.
+        name: "android.permission.INTERACT_ACROSS_USERS_FULL",
+        group: "",
+        protection: PermProtection::SystemOrSignature,
+        runtime_since_sdk: 0,
+    },
+    PermissionInfo {
+        // AOSP API 34: protectionLevel="signature".
+        // DocumentsUI / Storage Access Framework picker only.
+        name: "android.permission.MANAGE_DOCUMENTS",
+        group: "",
+        protection: PermProtection::Signature,
+        runtime_since_sdk: 0,
+    },
+    PermissionInfo {
+        // AOSP API 34: protectionLevel="signature|privileged".
+        // Telephony quick-response, system only.
+        name: "android.permission.SEND_RESPOND_VIA_MESSAGE",
+        group: "",
+        protection: PermProtection::SystemOrSignature,
+        runtime_since_sdk: 0,
+    },
+    PermissionInfo {
+        // AOSP API 34: protectionLevel="dangerous" (deprecated API 23).
+        // Third-party-reachable via grant → classifies UserGranted, not
+        // Open (more accurate than the Normal default).
+        name: "android.permission.MANAGE_ACCOUNTS",
+        group: "",
+        protection: PermProtection::Dangerous,
+        runtime_since_sdk: 23,
+    },
 ];
 
 #[cfg(test)]
@@ -569,6 +617,13 @@ mod tests {
             "android.permission.BIND_DEVICE_ADMIN",
             "android.permission.ACCESS_SURFACE_FLINGER",
             "android.permission.MANAGE_USERS",
+            // Cluster C — signature/system guards (MANAGE_ACCOUNTS excluded:
+            // it is Dangerous → third-party-obtainable, so this assertion
+            // would correctly fail for it).
+            "android.permission.DUMP",
+            "android.permission.INTERACT_ACROSS_USERS_FULL",
+            "android.permission.MANAGE_DOCUMENTS",
+            "android.permission.SEND_RESPOND_VIA_MESSAGE",
         ];
         for name in system_perms {
             let info = match lookup(name) {

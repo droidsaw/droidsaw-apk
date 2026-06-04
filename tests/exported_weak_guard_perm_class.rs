@@ -39,6 +39,13 @@ const SYSTEM_PERMS: &[&str] = &[
     "android.permission.BIND_DEVICE_ADMIN",
     "android.permission.ACCESS_SURFACE_FLINGER",
     "android.permission.MANAGE_USERS",
+    // Cluster C — signature/system guards. MANAGE_ACCOUNTS is intentionally
+    // absent: it is Dangerous (third-party-obtainable via grant), so it
+    // surfaces EXPORTED_USER_GRANTABLE, not silence.
+    "android.permission.DUMP",
+    "android.permission.INTERACT_ACROSS_USERS_FULL",
+    "android.permission.MANAGE_DOCUMENTS",
+    "android.permission.SEND_RESPOND_VIA_MESSAGE",
 ];
 
 fn manifest_with_guarded_receiver(perm: &str, target_sdk: u32) -> Manifest {
@@ -118,5 +125,47 @@ fn dangerous_perm_guard_emits_user_grantable_on_sdk23_plus() {
             .iter()
             .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains("READ_SMS")),
         "EXPORTED_WEAK_GUARD must not fire for runtime-granted permissions",
+    );
+}
+
+#[test]
+fn manage_accounts_emits_user_grantable_on_sdk23_plus() {
+    // MANAGE_ACCOUNTS is Dangerous (deprecated API 23) — third-party
+    // reachable via runtime grant, so on SDK 23+ it surfaces
+    // EXPORTED_USER_GRANTABLE, NOT EXPORTED_WEAK_GUARD. This is more
+    // accurate than the Normal default it had before the table entry.
+    let m = manifest_with_guarded_receiver("android.permission.MANAGE_ACCOUNTS", 33);
+    let findings = m.security_findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_USER_GRANTABLE" && f.detail.contains("MANAGE_ACCOUNTS")),
+        "expected EXPORTED_USER_GRANTABLE for MANAGE_ACCOUNTS on SDK 33; got {findings:?}",
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains("MANAGE_ACCOUNTS")),
+        "EXPORTED_WEAK_GUARD must not fire for MANAGE_ACCOUNTS (Dangerous, not Normal)",
+    );
+}
+
+#[test]
+fn signature_guard_emits_inventory_note() {
+    // A signature/system guard (DUMP) on an exported component surfaces the
+    // EXPORTED_SIGNATURE_GUARDED Info inventory note and no EXPORTED_WEAK_GUARD.
+    let m = manifest_with_guarded_receiver("android.permission.DUMP", 34);
+    let findings = m.security_findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_SIGNATURE_GUARDED" && f.detail.contains("DUMP")),
+        "expected EXPORTED_SIGNATURE_GUARDED inventory note for DUMP; got {findings:?}",
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains("DUMP")),
+        "EXPORTED_WEAK_GUARD must not fire for signature-guarded DUMP receiver",
     );
 }

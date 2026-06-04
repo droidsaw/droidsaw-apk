@@ -1445,7 +1445,12 @@ impl Manifest {
                             )));
                     }
                     crate::permissions::ComponentReachability::Restricted => {
-                        // Signature/system guard — effectively protected
+                        // Signature/system guard — effectively protected;
+                        // inventory note only (not a weakness, no CWE).
+                        findings.push(Finding::new("EXPORTED_SIGNATURE_GUARDED", droidsaw_common::Layer::Apk, Severity::Info, format!(
+                                "{} {} exported, guarded by signature/system permission {} — system/shell reachable only",
+                                c.kind, c.name, perm
+                            )));
                     }
                 }
             }
