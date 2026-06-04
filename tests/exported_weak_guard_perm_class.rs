@@ -23,7 +23,7 @@
 //! overhead.
 
 use droidsaw_apk::manifest::{
-    Component, ComponentKind, DeclaredPermission, Manifest, ProtectionLevel,
+    Component, ComponentKind, DeclaredPermission, Manifest, ProtectionLevel, Severity,
 };
 
 /// Permission names added to `KNOWN_PERMISSIONS`. All must classify as
@@ -207,6 +207,113 @@ fn weak_permission_guard_fires_on_exported_component() {
     );
 }
 
+/// Build a manifest with one exported receiver guarded by `guard`, where
+/// `guard` is app-declared at the given protection level/string.
+fn manifest_with_declared_guard(
+    guard: &str,
+    protection_level: &str,
+    level: ProtectionLevel,
+    target_sdk: u32,
+) -> Manifest {
+    let mut m = Manifest {
+        package: "com.example.test".into(),
+        target_sdk_int: target_sdk,
+        ..Default::default()
+    };
+    m.declared_permissions.push(DeclaredPermission {
+        name: guard.to_string(),
+        protection_level: protection_level.to_string(),
+        level,
+    });
+    m.components.push(Component {
+        kind: ComponentKind::Receiver,
+        name: "com.example.test.GuardedReceiver".into(),
+        exported: Some(true),
+        permission: Some(guard.to_string()),
+        ..Default::default()
+    });
+    m
+}
+
+#[test]
+fn declared_signature_guard_suppresses_weak_guard() {
+    // An app-declared signature custom permission is authoritative: the
+    // platform classifier defaults unknown customs to Normal (→ Open →
+    // EXPORTED_WEAK_GUARD), but the app's own protectionLevel proves it is
+    // signature-protected. No EXPORTED_WEAK_GUARD; instead the
+    // EXPORTED_SIGNATURE_GUARDED inventory note. (Pre-B false-positive Medium.)
+    let guard = "com.example.test.C2D_MESSAGE";
+    let m = manifest_with_declared_guard(guard, "signature", ProtectionLevel::Signature, 34);
+    let findings = m.security_findings();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains(guard)),
+        "EXPORTED_WEAK_GUARD fired for a declared-signature guard: {findings:?}",
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "WEAK_PERMISSION_GUARD" && f.detail.contains(guard)),
+        "WEAK_PERMISSION_GUARD fired for a declared-signature guard: {findings:?}",
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_SIGNATURE_GUARDED" && f.detail.contains(guard)),
+        "expected EXPORTED_SIGNATURE_GUARDED for a declared-signature guard; got {findings:?}",
+    );
+}
+
+#[test]
+fn declared_normal_guard_emits_high_not_medium() {
+    // A declared-normal custom guard on an exported component is provably
+    // weak from the app's own protectionLevel: exactly one finding,
+    // WEAK_PERMISSION_GUARD High, and NO EXPORTED_WEAK_GUARD Medium
+    // (the Medium+High double-count is eliminated).
+    let guard = "com.example.test.permission.PRIVATE";
+    let m = manifest_with_declared_guard(guard, "normal", ProtectionLevel::Normal, 34);
+    let findings = m.security_findings();
+    let weak_perm: Vec<_> = findings
+        .iter()
+        .filter(|f| f.id == "WEAK_PERMISSION_GUARD" && f.detail.contains(guard))
+        .collect();
+    assert_eq!(
+        weak_perm.len(),
+        1,
+        "expected exactly one WEAK_PERMISSION_GUARD; got {findings:?}",
+    );
+    assert_eq!(weak_perm[0].severity, Severity::High);
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains(guard)),
+        "EXPORTED_WEAK_GUARD Medium must not co-fire with WEAK_PERMISSION_GUARD: {findings:?}",
+    );
+}
+
+#[test]
+fn declared_dangerous_guard_user_grantable_sdk23() {
+    // A declared-dangerous custom guard on SDK 33 is third-party reachable
+    // via runtime grant → EXPORTED_USER_GRANTABLE Low; no WEAK_GUARD.
+    let guard = "com.example.test.permission.DANGEROUS";
+    let m = manifest_with_declared_guard(guard, "dangerous", ProtectionLevel::Dangerous, 33);
+    let findings = m.security_findings();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_USER_GRANTABLE" && f.detail.contains(guard)),
+        "expected EXPORTED_USER_GRANTABLE for a declared-dangerous guard on SDK 33; got {findings:?}",
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| (f.id == "EXPORTED_WEAK_GUARD" || f.id == "WEAK_PERMISSION_GUARD")
+                && f.detail.contains(guard)),
+        "no weak-guard finding must fire for a declared-dangerous guard: {findings:?}",
+    );
+}
+
 #[test]
 fn signature_guard_emits_inventory_note() {
     // A signature/system guard (DUMP) on an exported component surfaces the
@@ -225,4 +332,48 @@ fn signature_guard_emits_inventory_note() {
             .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains("DUMP")),
         "EXPORTED_WEAK_GUARD must not fire for signature-guarded DUMP receiver",
     );
+}
+
+#[test]
+fn platform_perm_redeclared_normal_uses_platform_level() {
+    // A platform permission's protection level is owned by the OS, not the
+    // app: PackageManager ignores an app's redeclaration of
+    // android.permission.* and enforces the platform level. So an app that
+    // squats android.permission.DUMP at protectionLevel="normal" cannot
+    // weaken it — the platform table (signature/system → Restricted) wins,
+    // and the exported receiver stays system-locked. No WEAK_PERMISSION_GUARD
+    // High and no EXPORTED_WEAK_GUARD Medium false positive; the
+    // EXPORTED_SIGNATURE_GUARDED Info inventory note fires instead.
+    let perm = "android.permission.DUMP";
+    let mut m = manifest_with_guarded_receiver(perm, 34);
+    // The squat: app declares the platform name at normal protection.
+    m.declared_permissions.push(DeclaredPermission {
+        name: perm.to_string(),
+        protection_level: "normal".to_string(),
+        level: ProtectionLevel::Normal,
+    });
+    let findings = m.security_findings();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "WEAK_PERMISSION_GUARD" && f.detail.contains(perm)),
+        "WEAK_PERMISSION_GUARD fired for a platform perm squatted at normal — \
+         an app cannot weaken android.permission.*: {findings:?}",
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.id == "EXPORTED_WEAK_GUARD" && f.detail.contains(perm)),
+        "EXPORTED_WEAK_GUARD fired for a platform perm squatted at normal: {findings:?}",
+    );
+    let sig_guarded: Vec<_> = findings
+        .iter()
+        .filter(|f| f.id == "EXPORTED_SIGNATURE_GUARDED" && f.detail.contains(perm))
+        .collect();
+    assert_eq!(
+        sig_guarded.len(),
+        1,
+        "expected EXPORTED_SIGNATURE_GUARDED Info for the platform-level DUMP guard; got {findings:?}",
+    );
+    assert_eq!(sig_guarded[0].severity, Severity::Info);
 }

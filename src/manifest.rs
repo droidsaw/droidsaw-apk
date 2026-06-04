@@ -255,17 +255,52 @@ pub enum ProtectionLevel {
 impl ProtectionLevel {
     /// Parse from manifest string (e.g. "normal", "0x00000001", "signature|privileged").
     pub fn parse(s: &str) -> Self {
-        let s = s.to_lowercase();
-        if s.contains("signature") || s.contains("0x2") || s.contains("0x00000002") {
-            if s.contains("system") || s.contains("privileged") || s.contains("0x10") {
-                ProtectionLevel::Internal
-            } else {
-                ProtectionLevel::Signature
+        let s = s.trim().to_ascii_lowercase();
+        // Numeric (aapt-compiled) form: low nibble = base protection level;
+        // high bits are flags (privileged/system/...) that only strengthen.
+        let numeric = s
+            .strip_prefix("0x")
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| s.parse::<u32>().ok());
+        if let Some(n) = numeric {
+            return match n & 0xf {
+                0 => ProtectionLevel::Normal,
+                1 => ProtectionLevel::Dangerous,
+                // signature base; any flag bit (privileged/system/...) -> internal-class
+                2 => {
+                    if n & !0xf != 0 {
+                        ProtectionLevel::Internal
+                    } else {
+                        ProtectionLevel::Signature
+                    }
+                }
+                3 | 4 => ProtectionLevel::Internal, // signatureOrSystem (legacy) / internal
+                _ => ProtectionLevel::Normal,       // unknown base -> weakest (safe over-report)
+            };
+        }
+        // Symbolic form: EXACT '|'-split token match (Android's grammar). A token
+        // that merely CONTAINS "signature"/"internal" (e.g. "notsignature") is NOT
+        // a signature level and must stay weak.
+        let mut base = ProtectionLevel::Normal;
+        let mut strong_flag = false;
+        for tok in s.split('|') {
+            match tok.trim() {
+                "dangerous" if base < ProtectionLevel::Dangerous => {
+                    base = ProtectionLevel::Dangerous
+                }
+                "signature" if base < ProtectionLevel::Signature => {
+                    base = ProtectionLevel::Signature
+                }
+                "signatureorsystem" | "internal" => return ProtectionLevel::Internal,
+                "privileged" | "system" | "verifier" | "installer" | "appop"
+                | "vendorprivileged" | "oem" | "setup" | "development" => strong_flag = true,
+                _ => {}
             }
-        } else if s.contains("dangerous") || s.contains("0x1") || s.contains("0x00000001") {
-            ProtectionLevel::Dangerous
+        }
+        if base == ProtectionLevel::Signature && strong_flag {
+            ProtectionLevel::Internal
         } else {
-            ProtectionLevel::Normal
+            base
         }
     }
 
@@ -1426,17 +1461,68 @@ impl Manifest {
                     .with_cwe(926));
                 continue;
             };
-            // Has a permission guard — check if it's actually protective
+            // Has a permission guard — check if it's actually protective.
+            // The app's own <permission> declaration (if any) is authoritative
+            // for its own custom permission: that is the protection level
+            // PackageManager enforces, so it overrides the platform/heuristic
+            // classifier for that guard. Fall back to the platform classifier
+            // for non-declared guards (platform perms, undeclared customs).
             {
-                let reach =
-                    crate::permissions::component_reachability(Some(perm), self.target_sdk_int);
+                // Only the permission's DEFINER sets its protection level: the
+                // platform owns android.permission.* names (an app cannot weaken
+                // a platform permission by redeclaring it — PackageManager
+                // enforces the platform level), so consult the app's
+                // <permission> declaration only for non-platform (custom) perms.
+                let declared_level = if crate::permissions::lookup(perm).is_some() {
+                    None
+                } else {
+                    self.declared_permissions
+                        .iter()
+                        .find(|d| d.name == perm)
+                        .map(|d| d.level)
+                };
+                let reach = match declared_level {
+                    Some(ProtectionLevel::Normal) => {
+                        crate::permissions::ComponentReachability::Open
+                    }
+                    Some(ProtectionLevel::Dangerous) => {
+                        if self.target_sdk_int >= 23 {
+                            crate::permissions::ComponentReachability::UserGranted
+                        } else {
+                            crate::permissions::ComponentReachability::Open
+                        }
+                    }
+                    Some(ProtectionLevel::Signature | ProtectionLevel::Internal) => {
+                        crate::permissions::ComponentReachability::Restricted
+                    }
+                    None => crate::permissions::component_reachability(
+                        Some(perm),
+                        self.target_sdk_int,
+                    ),
+                };
                 match reach {
                     crate::permissions::ComponentReachability::Open => {
-                        findings.push(Finding::new("EXPORTED_WEAK_GUARD", droidsaw_common::Layer::Apk, Severity::Medium, format!(
-                                "{} {} guarded by {} (normal — any app can obtain)",
-                                c.kind, c.name, perm
-                            ))
-                    .with_cwe(926));
+                        if declared_level == Some(ProtectionLevel::Normal) {
+                            // App-DECLARED normal guard: the app's own
+                            // protectionLevel proves the guard is weak — any
+                            // app can obtain it. WEAK_PERMISSION_GUARD now
+                            // shares the exported-non-main scope of this loop
+                            // (main-entry components are skipped at the top,
+                            // consistent with EXPORTED_NO_PERMISSION).
+                            findings.push(Finding::new("WEAK_PERMISSION_GUARD", droidsaw_common::Layer::Apk, Severity::High, format!(
+                                    "{} {} guarded by normal permission {} (any app can obtain)",
+                                    c.kind, c.name, perm
+                                ))
+                            .with_cwe(732));
+                        } else {
+                            // Platform/unknown guard classified weak by
+                            // inference — Medium/926.
+                            findings.push(Finding::new("EXPORTED_WEAK_GUARD", droidsaw_common::Layer::Apk, Severity::Medium, format!(
+                                    "{} {} guarded by {} (normal — any app can obtain)",
+                                    c.kind, c.name, perm
+                                ))
+                            .with_cwe(926));
+                        }
                     }
                     crate::permissions::ComponentReachability::UserGranted => {
                         findings.push(Finding::new("EXPORTED_USER_GRANTABLE", droidsaw_common::Layer::Apk, Severity::Low, format!(
@@ -1506,24 +1592,6 @@ impl Manifest {
                             )));
                     }
                 }
-            }
-        }
-
-        // Permission entailment: exported components guarded by app-declared
-        // normal permissions are effectively unprotected since any app can
-        // request normal permissions. Non-exported components are unreachable
-        // by other apps, so the "any app can obtain its guard" exposure claim
-        // does not apply to them.
-        for c in self.exported_components() {
-            if let Some(ref guard) = c.permission
-                && let Some(decl) = self.declared_permissions.iter().find(|d| d.name == *guard)
-                && decl.level.is_weak()
-            {
-                findings.push(Finding::new("WEAK_PERMISSION_GUARD", droidsaw_common::Layer::Apk, Severity::High, format!(
-                        "{} {} guarded by normal permission {} (any app can obtain)",
-                        c.kind, c.name, guard
-                    ))
-                    .with_cwe(732));
             }
         }
 
@@ -2206,5 +2274,82 @@ mod queries_sensitive_packages_tests {
             find_finding(&findings, "QUERIES_SENSITIVE_PACKAGES").is_none(),
             "non-watchlist queries → no finding"
         );
+    }
+}
+
+#[cfg(test)]
+mod protection_level_parse_tests {
+    //! Unit coverage for `ProtectionLevel::parse`.
+    //!
+    //! The directionality invariant is load-bearing: parse may only ever
+    //! over-report a guard as weak (Normal/Dangerous), never hide a weak
+    //! guard by mis-classifying it as Signature/Internal. A string that
+    //! merely CONTAINS a strong token (e.g. "notsignature") is not a
+    //! signature level under Android's `|`-delimited grammar and must stay
+    //! weak. The collision corpus below pins each input to its correct
+    //! bucket by hand verification against that grammar — an independent
+    //! oracle, not a mirror of `parse`'s own matching.
+    use super::*;
+
+    #[test]
+    fn named_and_hex_forms_classify_correctly() {
+        assert_eq!(ProtectionLevel::parse("internal"), ProtectionLevel::Internal);
+        assert_eq!(
+            ProtectionLevel::parse("signatureOrSystem"),
+            ProtectionLevel::Internal
+        );
+        assert_eq!(ProtectionLevel::parse("0x12"), ProtectionLevel::Internal);
+        assert_eq!(
+            ProtectionLevel::parse("0x00000012"),
+            ProtectionLevel::Internal
+        );
+        assert_eq!(
+            ProtectionLevel::parse("signature|privileged"),
+            ProtectionLevel::Internal
+        );
+        assert_eq!(
+            ProtectionLevel::parse("signature"),
+            ProtectionLevel::Signature
+        );
+        assert_eq!(ProtectionLevel::parse("normal"), ProtectionLevel::Normal);
+        assert_eq!(
+            ProtectionLevel::parse("dangerous"),
+            ProtectionLevel::Dangerous
+        );
+        assert_eq!(
+            ProtectionLevel::parse("0x00000001"),
+            ProtectionLevel::Dangerous
+        );
+    }
+
+    #[test]
+    fn parse_rejects_substring_collisions_and_honors_grammar() {
+        use ProtectionLevel::*;
+        let cases = [
+            // substring-collision strings that must NOT up-classify (the hide bug):
+            ("notsignature", Normal),
+            ("my_signature_thing", Normal),
+            ("internalerror", Normal),
+            ("signaturex", Normal),
+            ("0x2abc", Normal),
+            ("0xdeadbeef", Normal),
+            // genuine weak:
+            ("", Normal),
+            ("normal", Normal),
+            ("dangerous", Dangerous),
+            ("0x0", Normal),
+            ("0x1", Dangerous),
+            // genuine strong (symbolic + numeric + flags):
+            ("signature", Signature),
+            ("0x2", Signature),
+            ("signature|privileged", Internal),
+            ("signatureorsystem", Internal),
+            ("internal", Internal),
+            ("0x12", Internal),
+            ("0x00000012", Internal),
+        ];
+        for (input, want) in cases {
+            assert_eq!(ProtectionLevel::parse(input), want, "parse({input:?})");
+        }
     }
 }
