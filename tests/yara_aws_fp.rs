@@ -219,7 +219,10 @@ example AKIAIOSFODNN7EXAMPLE secretAccessKey wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMP
     ns_map.insert(target.to_string(), nss);
 
     let table = VerifierTable::default();
-    let annotated: Vec<AnnotatedMatch> = apply_verifiers(&raw, &table, &ns_map);
+    let crypto_strings_map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let annotated: Vec<AnnotatedMatch> =
+        apply_verifiers(&raw, &table, &ns_map, &crypto_strings_map);
 
     // After verification, the aws_secret_access_key match must be downgraded
     // to Low (not Confirm / Critical) because AwsSdkJavaV1 is in the namespace set.

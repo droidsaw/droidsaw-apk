@@ -756,6 +756,54 @@ impl super::Apk {
             dex_namespaces.insert(target, nss);
         }
 
+        // Step 1b: Cipher-bearing pool strings per DEX target. A crypto YARA
+        // match carries only the matched pattern bytes, not the enclosing
+        // string-pool entry, so the registration/denylist verifiers cannot see
+        // whether a cipher substring sits inside a genuine
+        // `Cipher.getInstance()` transform or a JCA provider-registration key.
+        // Re-derive the enclosing pool strings here: parse each DEX and collect
+        // the pool entries that contain any crypto cipher substring. Parse
+        // failure yields an empty Vec (graceful — the verifiers then keep the
+        // match, biasing toward not suppressing).
+        const CRYPTO_CIPHER_SUBSTRINGS: &[&str] = &[
+            "AES/ECB",
+            "AES_ECB",
+            "RSA/ECB/NoPadding",
+            "RSA/NONE/NoPadding",
+            "RC4",
+            "RC2",
+            "ARCFOUR",
+            "DES/ECB",
+            "DES/CBC",
+            "DESede",
+        ];
+        let mut dex_crypto_strings: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for dex in &self.dex {
+            let target = format!("dex:{}", dex.name);
+            let strings: Vec<String> =
+                match droidsaw_dex::parser::DexFile::parse(&dex.data, None) {
+                    Ok(df) => df
+                        .strings
+                        .iter()
+                        .filter_map(|s| {
+                            let text = s.as_str_lossy();
+                            let lower = text.to_ascii_lowercase();
+                            if CRYPTO_CIPHER_SUBSTRINGS
+                                .iter()
+                                .any(|p| lower.contains(&p.to_ascii_lowercase()))
+                            {
+                                Some(text.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+            dex_crypto_strings.insert(target, strings);
+        }
+
         // Step 2: YARA scan. The optional Finding surfaces cumulative
         // matched-data overflow (defense-in-depth against rule-flood
         // amplification). `yara_skip_assets` filters caller-named asset
@@ -808,10 +856,14 @@ impl super::Apk {
         };
 
         // Step 3: Verifier table — apply per-rule second-pass predicates.
-        // The default table has all 5 documented verifiers registered.
+        // The default table has the documented verifiers registered.
         let verifier_table = crate::yara_verify::VerifierTable::default();
-        let annotated =
-            crate::yara_verify::apply_verifiers(&all_matches, &verifier_table, &dex_namespaces);
+        let annotated = crate::yara_verify::apply_verifiers(
+            &all_matches,
+            &verifier_table,
+            &dex_namespaces,
+            &dex_crypto_strings,
+        );
 
         // Steps 4+5: Group by (rule, coalesce-key), pick the most-severe
         // member as the representative, then emit one finding per group.

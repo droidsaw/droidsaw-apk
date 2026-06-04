@@ -68,6 +68,13 @@ pub struct VerifierInput<'a> {
     /// non-DEX targets. Computed by `detect_library_namespaces` before the
     /// scan pass.
     pub namespaces: &'a std::collections::BTreeSet<LibraryNamespace>,
+    /// Cipher-bearing pool strings for the match's DEX target — the enclosing
+    /// DEX string-pool entries that contain a crypto cipher substring. Empty
+    /// for non-DEX targets and for DEX targets whose pool carries no
+    /// cipher-bearing string. Re-derived per-target by the audit caller via a
+    /// targeted DEX string-pool lookup, because a YARA match carries only the
+    /// matched pattern bytes, not the enclosing pool string.
+    pub crypto_strings: &'a [String],
 }
 
 /// Verdict returned by a verifier callback.
@@ -99,7 +106,7 @@ pub type VerifierFn = fn(&VerifierInput<'_>) -> VerifierVerdict;
 
 /// Registry of per-rule verifier callbacks.
 ///
-/// Construct via [`VerifierTable::default`] (which pre-registers the three
+/// Construct via [`VerifierTable::default`] (which pre-registers the
 /// documented verifiers) or [`VerifierTable::empty`] (testing).
 pub struct VerifierTable {
     /// Map from YARA rule identifier to verifier callback.
@@ -107,10 +114,13 @@ pub struct VerifierTable {
 }
 
 impl Default for VerifierTable {
-    /// Returns a table with the three documented verifiers pre-registered.
+    /// Returns a table with the documented verifiers pre-registered.
     fn default() -> Self {
         let mut t = Self::empty();
         t.register("aes_ecb_mode", verify_aes_ecb_mode);
+        t.register("rsa_no_padding", verify_rsa_no_padding);
+        t.register("rc4_rc2_weak_cipher", verify_rc4_rc2_weak_cipher);
+        t.register("des_weak_cipher", verify_des_weak_cipher);
         t.register("openai_api_key", verify_openai_api_key);
         t.register("aws_secret_access_key", verify_aws_secret_access_key);
         t
@@ -159,6 +169,10 @@ impl VerifierTable {
 /// The `namespaces_by_target` map provides the pre-computed library-namespace
 /// set for each DEX target (keyed by `m.target`). Non-DEX targets are looked
 /// up and return the empty set.
+///
+/// The `crypto_strings_by_target` map provides the cipher-bearing pool strings
+/// for each DEX target (keyed by `m.target`). Targets with no entry — including
+/// every non-DEX target — resolve to an empty slice.
 pub fn apply_verifiers<'a>(
     matches: impl IntoIterator<Item = &'a YaraMatch>,
     table: &VerifierTable,
@@ -166,6 +180,7 @@ pub fn apply_verifiers<'a>(
         String,
         std::collections::BTreeSet<LibraryNamespace>,
     >,
+    crypto_strings_by_target: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Vec<AnnotatedMatch> {
     static EMPTY_NS: std::sync::OnceLock<std::collections::BTreeSet<LibraryNamespace>> =
         std::sync::OnceLock::new();
@@ -181,7 +196,15 @@ pub fn apply_verifiers<'a>(
             continue;
         };
         let namespaces = namespaces_by_target.get(&m.target).unwrap_or(empty_ns);
-        let input = VerifierInput { m, namespaces };
+        let crypto_strings = crypto_strings_by_target
+            .get(&m.target)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let input = VerifierInput {
+            m,
+            namespaces,
+            crypto_strings,
+        };
         let verdict = verifier(&input);
         match &verdict {
             VerifierVerdict::Dismiss { .. } => {
@@ -235,6 +258,90 @@ pub fn match_to_finding_verified(
     finding
 }
 
+// ── Crypto registration/denylist context ────────────────────────────────────
+
+/// True when `s` is NOT a genuine `Cipher.getInstance()` transform — i.e. it is
+/// a JCA provider-registration key, a fully-qualified class name, an
+/// error/log message, a cipher-suite constant, or a regex-style denylist
+/// pattern, rather than an algorithm transform string passed to
+/// `Cipher.getInstance()`.
+///
+/// A genuine transform has the shape `ALGO[/MODE/PADDING]` and is restricted to
+/// ASCII alphanumerics, `/`, and `-`. Such a string never contains a dot,
+/// whitespace, `$`, or a regex metacharacter, so this predicate never reports a
+/// genuine transform as downgradeable (it is biased toward keeping a match).
+///
+/// Kept (NOT downgradeable) when:
+/// - `s` contains `getInstance(` (case-insensitive) — a stored cipher-construction
+///   call literal is direct usage evidence, even though it also contains `(`.
+///   This guard runs first so a literal such as `Cipher.getInstance("DESede")`
+///   is kept rather than read as a registration string.
+///
+/// Downgradeable when ANY of:
+/// - `s` contains ASCII whitespace (space, tab, newline) — an error/log message;
+/// - `s` contains any of `.` `$` `|` `*` `[` `]` `(` `)` `\` `?` `^` — a JCA
+///   property key, FQCN, Java inner-class name, or regex-style denylist entry;
+/// - `s` starts with `TLS_` or `SSL_` (case-insensitive) — a cipher-suite
+///   constant, typically an allow/deny list entry.
+fn is_downgradeable_crypto_context(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("getinstance(") {
+        return false;
+    }
+    if lower.starts_with("tls_") || lower.starts_with("ssl_") {
+        return true;
+    }
+    s.bytes().any(|b| {
+        b == b' '
+            || b == b'\t'
+            || b == b'\n'
+            || b == b'\r'
+            || matches!(
+                b,
+                b'.' | b'$' | b'|' | b'*' | b'[' | b']' | b'(' | b')' | b'\\' | b'?' | b'^'
+            )
+    })
+}
+
+/// Shared core for the crypto-context verifiers. `patterns` are the cipher
+/// substrings for one rule (case-insensitive). Returns:
+/// - `None` when no pool string for this target contains any of `patterns` —
+///   no pool evidence, so the caller keeps the match (bias-to-keep);
+/// - `Some(Downgrade { to: Info, .. })` when every cipher-bearing pool string
+///   is a registration/class-name/denylist string (not a `getInstance()`
+///   transform);
+/// - `None` when at least one cipher-bearing pool string is a genuine
+///   transform — the match is kept.
+fn verify_crypto_registration(
+    input: &VerifierInput<'_>,
+    patterns: &[&str],
+) -> Option<VerifierVerdict> {
+    let mut cipher_strings = input.crypto_strings.iter().filter(|s| {
+        let lower = s.to_ascii_lowercase();
+        patterns
+            .iter()
+            .any(|p| lower.contains(&p.to_ascii_lowercase()))
+    });
+    // Split head from tail: take the first cipher-bearing string, then let
+    // `all()` short-circuit over the remainder. A single forward traversal;
+    // `peek()` would yield `Option<&&String>` and need an extra deref here.
+    let first = cipher_strings.next();
+    let Some(first) = first else {
+        // No cipher-bearing pool string for this target — no pool evidence.
+        return None;
+    };
+    let all_registration = is_downgradeable_crypto_context(first)
+        && cipher_strings.all(|s| is_downgradeable_crypto_context(s));
+    if all_registration {
+        Some(VerifierVerdict::Downgrade {
+            reason: "all matched cipher strings are JCA provider-registration, class-name, or denylist strings, not getInstance() usage",
+            to: droidsaw_common::Severity::Info,
+        })
+    } else {
+        None
+    }
+}
+
 // ── Verifier implementations ──────────────────────────────────────────────────
 
 /// Verifier for `aes_ecb_mode`.
@@ -266,7 +373,49 @@ pub fn verify_aes_ecb_mode(input: &VerifierInput<'_>) -> VerifierVerdict {
             to: droidsaw_common::Severity::Info,
         };
     }
-    VerifierVerdict::Confirm
+    verify_crypto_registration(input, AES_ECB_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Cipher substrings for the `aes_ecb_mode` rule (mirror `rules/crypto.yar`).
+///
+/// Mirrors the rule's `$ecb1`/`$ecb2` literals only. The rule's third pattern,
+/// `getInstance("AES")` (bare-`AES`, the default-ECB-provider case), is not
+/// listed: its pool form does not contain `AES/ECB`, so a match that fired only
+/// via that pattern collects no cipher-bearing string here and falls through to
+/// Confirm (bias-to-keep). The one residual blind spot is a pool that holds a
+/// bare-`getInstance("AES")` usage string AND a registration string containing
+/// `AES/ECB` from a non-BouncyCastle provider: the registration string is the
+/// only collected cipher-bearing string, so the match downgrades to Info even
+/// though usage is present. String shape cannot resolve this; per-class
+/// xref attribution, which sees the loading class, resolves it.
+const AES_ECB_PATTERNS: &[&str] = &["AES/ECB", "AES_ECB"];
+/// Cipher substrings for the `rsa_no_padding` rule (mirror `rules/crypto.yar`).
+const RSA_NO_PADDING_PATTERNS: &[&str] = &["RSA/ECB/NoPadding", "RSA/NONE/NoPadding"];
+/// Cipher substrings for the `rc4_rc2_weak_cipher` rule (mirror `rules/crypto.yar`).
+const RC4_RC2_PATTERNS: &[&str] = &["RC4", "RC2", "ARCFOUR"];
+/// Cipher substrings for the `des_weak_cipher` rule (mirror `rules/crypto.yar`).
+const DES_PATTERNS: &[&str] = &["DES/ECB", "DES/CBC", "DESede"];
+
+/// Verifier for `rsa_no_padding`. Downgrades to Info when every cipher-bearing
+/// pool string for the match's DEX target is a JCA registration/class-name/
+/// denylist string rather than a `Cipher.getInstance()` transform.
+pub fn verify_rsa_no_padding(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, RSA_NO_PADDING_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Verifier for `rc4_rc2_weak_cipher`. Downgrades to Info when every
+/// cipher-bearing pool string for the match's DEX target is a JCA
+/// registration/class-name/denylist string rather than a
+/// `Cipher.getInstance()` transform.
+pub fn verify_rc4_rc2_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, RC4_RC2_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Verifier for `des_weak_cipher`. Downgrades to Info when every cipher-bearing
+/// pool string for the match's DEX target is a JCA registration/class-name/
+/// denylist string rather than a `Cipher.getInstance()` transform.
+pub fn verify_des_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, DES_PATTERNS).unwrap_or(VerifierVerdict::Confirm)
 }
 
 /// Verifier for `openai_api_key`.
@@ -460,6 +609,24 @@ mod tests {
         std::collections::BTreeSet::new()
     }
 
+    fn empty_cs() -> std::collections::BTreeMap<String, Vec<String>> {
+        std::collections::BTreeMap::new()
+    }
+
+    /// Build a `VerifierInput` with the given crypto pool strings and no
+    /// namespaces, for the crypto-context predicate/verifier tests.
+    fn crypto_input<'a>(
+        m: &'a YaraMatch,
+        ns: &'a std::collections::BTreeSet<LibraryNamespace>,
+        crypto_strings: &'a [String],
+    ) -> VerifierInput<'a> {
+        VerifierInput {
+            m,
+            namespaces: ns,
+            crypto_strings,
+        }
+    }
+
     fn with_bc() -> std::collections::BTreeSet<LibraryNamespace> {
         let mut ns = std::collections::BTreeSet::new();
         ns.insert(LibraryNamespace::BouncyCastle);
@@ -473,7 +640,7 @@ mod tests {
     fn aes_ecb_mode_bouncycastle_downgrades_to_info() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
         let ns = with_bc();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aes_ecb_mode(&input);
         matches!(
             verdict,
@@ -489,7 +656,7 @@ mod tests {
     fn aes_ecb_mode_no_bouncycastle_confirms() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aes_ecb_mode(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -509,7 +676,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -532,7 +699,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -557,7 +724,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -582,7 +749,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(
             verdict,
@@ -606,7 +773,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_openai_api_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -622,7 +789,7 @@ mod tests {
             vec![],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Dismiss { .. }));
     }
@@ -639,7 +806,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(
             verdict,
@@ -663,7 +830,7 @@ mod tests {
             )],
         );
         let ns = empty_ns();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
     }
@@ -685,7 +852,7 @@ mod tests {
         );
         let mut ns = std::collections::BTreeSet::new();
         ns.insert(LibraryNamespace::AwsSdkJavaV2);
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(
@@ -713,7 +880,7 @@ mod tests {
         );
         let mut ns = std::collections::BTreeSet::new();
         ns.insert(LibraryNamespace::AwsSdkJavaV1);
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(
@@ -740,7 +907,7 @@ mod tests {
         );
         // BouncyCastle namespace present but NOT AwsSdk — should not suppress.
         let ns = with_bc();
-        let input = VerifierInput { m: &m, namespaces: &ns };
+        let input = VerifierInput { m: &m, namespaces: &ns, crypto_strings: &[] };
         let verdict = verify_aws_secret_access_key(&input);
         assert!(
             matches!(verdict, VerifierVerdict::Confirm),
@@ -756,7 +923,7 @@ mod tests {
         let table = VerifierTable::empty();
         let m = make_match("some_other_rule", "dex:classes.dex", vec![]);
         let ns_map = std::collections::BTreeMap::new();
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map);
+        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0].verdict, VerifierVerdict::Confirm));
     }
@@ -772,7 +939,7 @@ mod tests {
             vec![("$key".to_string(), b"AKIAIOSFODNN7EXAMPLE".to_vec())],
         );
         let ns_map = std::collections::BTreeMap::new();
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map);
+        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
         assert!(out.is_empty(), "dismissed match must be dropped");
     }
 
@@ -789,7 +956,7 @@ mod tests {
         > = std::collections::BTreeMap::new();
         ns_map.insert("dex:classes.dex".to_string(), with_bc());
 
-        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map);
+        let out = apply_verifiers(std::slice::from_ref(&m), &table, &ns_map, &empty_cs());
         assert_eq!(out.len(), 1);
         assert!(matches!(
             out[0].verdict,
@@ -800,17 +967,211 @@ mod tests {
         ));
     }
 
-    /// Default table has all 3 verifiers registered.
+    /// Default table has the documented verifiers registered, including the
+    /// four crypto-context verifiers.
     #[test]
-    fn verifier_table_default_has_three_verifiers() {
+    fn verifier_table_default_has_documented_verifiers() {
         let table = VerifierTable::default();
         assert!(table.get("aes_ecb_mode").is_some());
+        assert!(table.get("rsa_no_padding").is_some());
+        assert!(table.get("rc4_rc2_weak_cipher").is_some());
+        assert!(table.get("des_weak_cipher").is_some());
         assert!(table.get("openai_api_key").is_some());
         assert!(table.get("aws_secret_access_key").is_some());
         // Unregistered rules return None
-        assert!(table.get("des_weak_cipher").is_none());
         assert!(table.get("hardcoded_iv_zeros").is_none());
         assert!(table.get("jwt_token").is_none());
-        assert!(table.get("rsa_no_padding").is_none());
+    }
+
+    // ── is_downgradeable_crypto_context predicate ─────────────────────────
+
+    /// KEEP set: genuine `Cipher.getInstance()` transforms are never
+    /// reported downgradeable (predicate returns false).
+    #[test]
+    fn crypto_context_keeps_genuine_transforms() {
+        let keep = [
+            "AES/ECB/NoPadding",
+            "AES/ECB/PKCS5Padding",
+            "RSA/ECB/NoPadding",
+            "DESede",
+            "RC4",
+            "RC2",
+            "ARCFOUR",
+            "DES/CBC/PKCS5Padding",
+            "RSA/ECB/OAEPWithSHA-256AndMGF1Padding",
+        ];
+        for s in keep {
+            assert!(
+                !is_downgradeable_crypto_context(s),
+                "genuine transform must be kept: {s:?}"
+            );
+        }
+    }
+
+    /// DOWNGRADE set: registration keys, FQCNs, inner-class names,
+    /// error messages, regex denylists, and cipher-suite constants are all
+    /// reported downgradeable (predicate returns true).
+    #[test]
+    fn crypto_context_downgrades_registration_strings() {
+        let downgrade = [
+            "Alg.Alias.Cipher.ARCFOUR",
+            "AlgorithmParameterGenerator.DESEDE",
+            "com.jcraft.jsch.jce.ARCFOUR",
+            "SecretKey is not a parity-adjusted DESEDE key",
+            ".*(_DES|DH_|DSS|EXPORT|MD5|NULL|RC4|TLS_FALLBACK_SCSV).*",
+            "OpenSSLEvpCipherDESEDE$CBC$NoPadding",
+            "TLS_RSA_WITH_RC4_128_SHA",
+            "Cipher.AES/ECB/PKCS7Padding",
+        ];
+        for s in downgrade {
+            assert!(
+                is_downgradeable_crypto_context(s),
+                "registration/denylist string must be downgradeable: {s:?}"
+            );
+        }
+    }
+
+    // ── crypto-registration verifiers ─────────────────────────────────────
+
+    /// Mixed pool (one genuine transform + one registration string) for a
+    /// rule keeps the match (Confirm).
+    #[test]
+    fn crypto_registration_mixed_pool_confirms() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec![
+            "AES/ECB/PKCS5Padding".to_string(),
+            "Alg.Alias.Cipher.AES/ECB/NoPadding".to_string(),
+        ];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_aes_ecb_mode(&input),
+            VerifierVerdict::Confirm
+        ));
+    }
+
+    /// All-registration pool downgrades to Info.
+    #[test]
+    fn crypto_registration_all_registration_downgrades() {
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec![
+            "AlgorithmParameterGenerator.DESEDE".to_string(),
+            "OpenSSLEvpCipherDESEDE$CBC$NoPadding".to_string(),
+        ];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_des_weak_cipher(&input),
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            }
+        ));
+    }
+
+    /// Empty crypto_strings (no pool evidence) keeps the match (Confirm).
+    #[test]
+    fn crypto_registration_empty_pool_confirms() {
+        let m = make_match("rc4_rc2_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let input = crypto_input(&m, &ns, &[]);
+        assert!(matches!(
+            verify_rc4_rc2_weak_cipher(&input),
+            VerifierVerdict::Confirm
+        ));
+    }
+
+    /// A genuine transform alone keeps the match (Confirm); rsa rule.
+    #[test]
+    fn crypto_registration_genuine_transform_confirms() {
+        let m = make_match("rsa_no_padding", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec!["RSA/ECB/NoPadding".to_string()];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_rsa_no_padding(&input),
+            VerifierVerdict::Confirm
+        ));
+    }
+
+    /// All-registration pool for rc4 downgrades to Info.
+    #[test]
+    fn crypto_registration_rc4_alias_downgrades() {
+        let m = make_match("rc4_rc2_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec![
+            "Alg.Alias.Cipher.ARCFOUR".to_string(),
+            "com.jcraft.jsch.jce.ARCFOUR".to_string(),
+        ];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_rc4_rc2_weak_cipher(&input),
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            }
+        ));
+    }
+
+    /// aes verifier: BouncyCastle namespace path still downgrades even with
+    /// a genuine transform in the pool (the BC path is OR-combined).
+    #[test]
+    fn crypto_registration_aes_bouncycastle_path_still_downgrades() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = with_bc();
+        let cs = vec!["AES/ECB/PKCS5Padding".to_string()];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_aes_ecb_mode(&input),
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            }
+        ));
+    }
+
+    /// A stored `Cipher.getInstance("…")` call literal is usage evidence: the
+    /// predicate keeps it despite the parentheses, and a pool whose only
+    /// cipher-bearing string is such a literal keeps the match.
+    #[test]
+    fn crypto_context_keeps_getinstance_call_literals() {
+        assert!(!is_downgradeable_crypto_context("Cipher.getInstance(\"DESede\")"));
+        assert!(!is_downgradeable_crypto_context("javax.crypto.Cipher.getInstance(\"RC4\")"));
+        let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec!["Cipher.getInstance(\"DESede\")".to_string()];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_des_weak_cipher(&input),
+            VerifierVerdict::Confirm
+        ));
+    }
+
+    /// `TLS_`/`SSL_` cipher-suite constants are downgradeable regardless of case.
+    #[test]
+    fn crypto_context_tls_suite_case_insensitive() {
+        assert!(is_downgradeable_crypto_context("TLS_RSA_WITH_RC4_128_SHA"));
+        assert!(is_downgradeable_crypto_context("tls_rsa_with_rc4_128_sha"));
+        assert!(is_downgradeable_crypto_context("ssl_rsa_with_des_cbc_sha"));
+    }
+
+    /// Pins the documented `aes_ecb_mode` blind spot: a pool whose only
+    /// `AES/ECB`-bearing string is a registration alias downgrades to Info even
+    /// without a BouncyCastle namespace. A co-located bare-`getInstance("AES")`
+    /// usage string is not collected by `AES_ECB_PATTERNS`, so string shape
+    /// cannot keep it here — resolved by per-class xref attribution downstream.
+    #[test]
+    fn aes_ecb_registration_only_pool_downgrades() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let cs = vec!["Alg.Alias.Cipher.AES/ECB/PKCS7Padding".to_string()];
+        let input = crypto_input(&m, &ns, &cs);
+        assert!(matches!(
+            verify_aes_ecb_mode(&input),
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                ..
+            }
+        ));
     }
 }
