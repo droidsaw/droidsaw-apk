@@ -82,7 +82,7 @@ pub fn bundled_credential_rules() -> Option<&'static Rules> {
 #[derive(Debug, Clone)]
 pub struct YaraMatch {
     /// Target this match came from (e.g. `"dex:classes.dex"`,
-    /// `"elf:lib/arm64-v8a/libfoo.so"`, `"manifest"`).
+    /// `"so:lib/arm64-v8a/libfoo.so"`, `"asset:..."`, `"resources.arsc:N"`).
     pub target: String,
     /// The YARA rule identifier that matched.
     pub rule: String,
@@ -1469,7 +1469,7 @@ pub fn match_to_finding(m: &YaraMatch) -> droidsaw_common::Finding {
     // finding is a credential (leaked keys are urgent regardless of location).
     let is_non_code = m.target.starts_with("asset:")
         || m.target.starts_with("resources")
-        || m.target.starts_with("lib/");
+        || m.target.starts_with("so:");
     let is_credential = id == "YARA_CREDENTIAL";
     let effective_severity = if is_non_code && !is_credential {
         droidsaw_common::Severity::Info
@@ -1800,6 +1800,57 @@ mod tests {
         let f = match_to_finding_with_provenance(&m, &nss);
         assert_eq!(f.id, "YARA_CRYPTO");
         assert_eq!(f.severity, droidsaw_common::Severity::Critical);
+    }
+
+    #[test]
+    fn native_lib_crypto_match_downgrades_to_info() {
+        // A weak-crypto byte-pattern match inside a native .so (target prefix
+        // "so:") is unsubstantiated: droidsaw does no native disassembly, so it
+        // cannot distinguish a bundled crypto library's own implementation
+        // (e.g. libsqlcipher) from app misuse. It downgrades to Info via the
+        // non-code-layer auto-triage rather than firing at Critical.
+        let m = YaraMatch {
+            target: "so:lib/arm64-v8a/libsqlcipher.so".to_string(),
+            rule: "aes_ecb_mode".to_string(),
+            namespace: "crypto".to_string(),
+            tags: vec![],
+            metadata: vec![
+                ("category".to_string(), "crypto".to_string()),
+                ("severity".to_string(), "critical".to_string()),
+            ],
+            matched_strings: vec![],
+        };
+        let f = match_to_finding(&m);
+        assert_eq!(f.id, "YARA_CRYPTO");
+        assert_eq!(
+            f.severity,
+            droidsaw_common::Severity::Info,
+            "native-.so crypto byte-pattern must downgrade to Info (non-code layer)"
+        );
+    }
+
+    #[test]
+    fn native_lib_credential_match_stays_at_severity() {
+        // Credentials are exempt from the non-code downgrade — a leaked key in
+        // a native .so is still a leak. A YARA_CREDENTIAL keeps its severity.
+        let m = YaraMatch {
+            target: "so:lib/arm64-v8a/libsecrets.so".to_string(),
+            rule: "aws_secret_access_key".to_string(),
+            namespace: "credential".to_string(),
+            tags: vec![],
+            metadata: vec![
+                ("category".to_string(), "credential".to_string()),
+                ("severity".to_string(), "critical".to_string()),
+            ],
+            matched_strings: vec![],
+        };
+        let f = match_to_finding(&m);
+        assert_eq!(f.id, "YARA_CREDENTIAL");
+        assert_eq!(
+            f.severity,
+            droidsaw_common::Severity::Critical,
+            "native-.so credential must not be downgraded (leaked key is urgent regardless of layer)"
+        );
     }
 
     #[test]
