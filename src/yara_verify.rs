@@ -403,24 +403,33 @@ fn class_is_first_party(class: &str, pkg: &str) -> bool {
 /// e.g. `La/b/C;`, `Lx/Y;`, or a `-repackageclasses 'com.x'` form `Lcom/x/A;`.
 ///
 /// The leading `L` and any array `[` markers are stripped, the descriptor is
-/// split on `/`, and the final segment (the class name) is dropped. Of the
-/// first up-to-two package segments, the predicate returns true when ANY is
-/// non-empty and ≤2 chars. Using ANY (not ALL) catches the repackage form whose
-/// first segment is a real-length domain prefix (`com`/`org`/…) but whose second
-/// segment is a single renamed char (`Lcom/x/`). The bias is toward classifying
-/// uncertain shapes as obfuscated, which keeps the match (does not suppress).
-/// A descriptor with no package segments (a bare class name) is not obfuscated.
+/// split on `/`, and the final segment (the class name) is separated from the
+/// package segments. Returns true when:
+/// - ANY of the first two package segments is non-empty and ≤2 chars — catches
+///   `La/b/C;`, `Lx/Y;`, and the `-repackageclasses 'com.x'` form `Lcom/x/A;`
+///   (real-length first segment, single renamed second segment); or
+/// - the descriptor has NO package (a flat `-repackageclasses ''` shape) and a
+///   short class name (≤3 chars), e.g. `Li5;` / `Lqk2;`.
+///
+/// Using ANY (not ALL) and covering the bare-class shape biases toward
+/// classifying uncertain code as obfuscated, which KEEPS the match (it does not
+/// suppress) — the safe direction for an attribution that cannot otherwise tell
+/// repackaged app code from a third-party library.
 fn class_is_obfuscated(class: &str) -> bool {
     let stripped = class.trim_start_matches(['[', 'L']);
-    let mut segments: Vec<&str> = stripped.split('/').collect();
-    // Drop the class name (last segment); what remains are package segments.
-    segments.pop();
-    let pkg_segments: Vec<&str> = segments.into_iter().take(2).collect();
-    if pkg_segments.is_empty() {
+    let segments: Vec<&str> = stripped.split('/').collect();
+    let Some((class_name, pkg_segments)) = segments.split_last() else {
         return false;
+    };
+    if pkg_segments.is_empty() {
+        // Bare class, no package (R8 `-repackageclasses ''` flat output). A short
+        // name (≤3 chars, the R8 flat-rename range) is the repackage shape.
+        let name = class_name.trim_end_matches(';');
+        return !name.is_empty() && name.len() <= 3;
     }
     pkg_segments
         .iter()
+        .take(2)
         .any(|seg| !seg.is_empty() && seg.len() <= 2)
 }
 
@@ -1466,8 +1475,13 @@ mod tests {
         // `-repackageclasses 'com.x'` form: real-length first segment, renamed
         // single-char second segment — caught by the ANY rule.
         assert!(class_is_obfuscated("Lcom/x/A;"));
+        // Bare flat-repackaged classes (no package, short name).
+        assert!(class_is_obfuscated("Li5;"));
+        assert!(class_is_obfuscated("Lqk2;"));
         assert!(!class_is_obfuscated("Lcom/foo/Bar;"));
         assert!(!class_is_obfuscated("Lorg/bouncycastle/crypto/X;"));
+        // A bare class with a real (longer) name is not the repackage shape.
+        assert!(!class_is_obfuscated("LCryptoUtil;"));
     }
 
     /// Build a `VerifierInput` whose locality fields carry the given loaders
