@@ -1481,63 +1481,6 @@ pub fn match_to_finding(m: &YaraMatch) -> droidsaw_common::Finding {
         .with_source(droidsaw_common::Source::Yara)
 }
 
-/// Convert a [`YaraMatch`] into a [`droidsaw_common::Finding`], with awareness
-/// of which third-party library namespaces are present in the DEX buffer this
-/// match came from.
-///
-/// Callers pass the namespace set returned by [`detect_library_namespaces`]
-/// over the same buffer (one set per DEX target). When the match's category
-/// is `crypto` AND `namespaces` is non-empty, the finding is reclassified
-/// from `YARA_CRYPTO` (Critical/High) to `LIBRARY_CRYPTO` (Info) and the
-/// detail string names the responsible library.
-///
-/// Non-crypto matches and matches whose `namespaces` set is empty are
-/// emitted unchanged via `match_to_finding`.
-pub fn match_to_finding_with_provenance(
-    m: &YaraMatch,
-    namespaces: &std::collections::BTreeSet<LibraryNamespace>,
-) -> droidsaw_common::Finding {
-    let metadata_get = |key: &str| -> Option<String> {
-        m.metadata
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
-
-    let category = metadata_get("category").unwrap_or_default();
-    let is_crypto = category == "crypto";
-
-    // Library-crypto re-tagging applies only to crypto rules. For every
-    // other category, fall through to the legacy emit path so we don't
-    // change behaviour for credentials, packers, obfuscators, etc. The
-    // umbrella `provenance-aware-suppression-layer` will revisit the
-    // other categories at its pickup.
-    if !is_crypto || namespaces.is_empty() {
-        return match_to_finding(m);
-    }
-
-    let description = metadata_get("description").unwrap_or_else(|| m.rule.clone());
-
-    // Stable, sorted (BTreeSet iterates in order) library list embedded in
-    // the detail string so analysts can see WHY the finding was downgraded.
-    // Used only for non-empty sets — guarded above.
-    let library_list: Vec<&'static str> = namespaces.iter().map(|n| n.label()).collect();
-    let library_csv = library_list.join(", ");
-
-    let detail = format!(
-        "{}: {} (found in {}; namespace presence: {})",
-        m.rule, description, m.target, library_csv
-    );
-
-    droidsaw_common::Finding::new(
-        "LIBRARY_CRYPTO",
-        droidsaw_common::Layer::Apk,
-        droidsaw_common::Severity::Info,
-        detail,
-    )
-    .with_source(droidsaw_common::Source::Yara)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1760,9 +1703,10 @@ mod tests {
     }
 
     #[test]
-    fn match_to_finding_with_provenance_non_crypto_falls_through() {
-        // Credential category should NOT be re-tagged even when namespaces
-        // is non-empty. The umbrella owns credential gating.
+    fn match_to_finding_non_crypto_emits_category_id() {
+        // Credential category emits YARA_CREDENTIAL at the rule severity.
+        // (Library-namespace presence no longer reaches this path; crypto
+        // attribution is decided per-class in the verifier table.)
         let m = YaraMatch {
             target: "dex:classes.dex".to_string(),
             rule: "aws_secret_access_key".to_string(),
@@ -1774,17 +1718,17 @@ mod tests {
             ],
             matched_strings: vec![],
         };
-        let mut nss = std::collections::BTreeSet::new();
-        nss.insert(LibraryNamespace::BouncyCastle);
-        let f = match_to_finding_with_provenance(&m, &nss);
+        let f = match_to_finding(&m);
         assert_eq!(f.id, "YARA_CREDENTIAL");
         assert_eq!(f.severity, droidsaw_common::Severity::Critical);
     }
 
     #[test]
-    fn match_to_finding_with_provenance_crypto_empty_namespaces_falls_through() {
-        // Crypto match in a DEX with NO library namespaces present. Must
-        // emit YARA_CRYPTO at the rule's stated severity (Critical).
+    fn match_to_finding_crypto_emits_yara_crypto_at_rule_severity() {
+        // A crypto match on a DEX target emits YARA_CRYPTO at the rule's
+        // stated severity. The crypto downgrade is no longer driven by
+        // byte-presence of a library marker; it is applied by the per-class
+        // verifier table in `match_to_finding_verified`.
         let m = YaraMatch {
             target: "dex:classes.dex".to_string(),
             rule: "aes_ecb_mode".to_string(),
@@ -1796,8 +1740,7 @@ mod tests {
             ],
             matched_strings: vec![],
         };
-        let nss = std::collections::BTreeSet::new();
-        let f = match_to_finding_with_provenance(&m, &nss);
+        let f = match_to_finding(&m);
         assert_eq!(f.id, "YARA_CRYPTO");
         assert_eq!(f.severity, droidsaw_common::Severity::Critical);
     }
@@ -1854,65 +1797,10 @@ mod tests {
     }
 
     #[test]
-    fn match_to_finding_with_provenance_crypto_with_namespace_retags_to_library_crypto() {
-        // Acceptance gate 1 (mechanism): crypto + library namespace ⇒
-        // LIBRARY_CRYPTO Info. The detail string names the library.
-        let m = YaraMatch {
-            target: "dex:classes.dex".to_string(),
-            rule: "rc4_rc2_weak_cipher".to_string(),
-            namespace: "crypto".to_string(),
-            tags: vec![],
-            metadata: vec![
-                ("category".to_string(), "crypto".to_string()),
-                ("severity".to_string(), "critical".to_string()),
-                (
-                    "description".to_string(),
-                    "RC4 or RC2 stream cipher".to_string(),
-                ),
-            ],
-            matched_strings: vec![],
-        };
-        let mut nss = std::collections::BTreeSet::new();
-        nss.insert(LibraryNamespace::BouncyCastle);
-        let f = match_to_finding_with_provenance(&m, &nss);
-        assert_eq!(f.id, "LIBRARY_CRYPTO");
-        assert_eq!(f.severity, droidsaw_common::Severity::Info);
-        assert!(f.detail.contains("BouncyCastle"));
-        assert!(f.detail.contains("rc4_rc2_weak_cipher"));
-        assert!(f.detail.contains("dex:classes.dex"));
-    }
-
-    #[test]
-    fn match_to_finding_with_provenance_lists_multiple_namespaces() {
-        // When multiple libraries are present in the same buffer, list
-        // all of them in the detail string (sorted, comma-separated).
-        let m = YaraMatch {
-            target: "dex:classes.dex".to_string(),
-            rule: "aes_ecb_mode".to_string(),
-            namespace: "crypto".to_string(),
-            tags: vec![],
-            metadata: vec![
-                ("category".to_string(), "crypto".to_string()),
-                ("severity".to_string(), "critical".to_string()),
-            ],
-            matched_strings: vec![],
-        };
-        let mut nss = std::collections::BTreeSet::new();
-        nss.insert(LibraryNamespace::BouncyCastle);
-        nss.insert(LibraryNamespace::Jasypt);
-        let f = match_to_finding_with_provenance(&m, &nss);
-        assert_eq!(f.id, "LIBRARY_CRYPTO");
-        // BouncyCastle (variant ordinal 0) before Jasypt (ordinal 7) per
-        // BTreeSet ordering on the enum's declared variant order.
-        assert!(f.detail.contains("BouncyCastle, Jasypt"));
-    }
-
-    #[test]
-    fn match_to_finding_with_provenance_preserves_legacy_for_non_dex_targets() {
-        // A crypto match on a non-DEX target (asset/lib/manifest) doesn't
-        // pass through the namespace gate — caller passes empty set, we
-        // fall through to the legacy emit which already auto-downgrades
-        // non-code targets to Info.
+    fn match_to_finding_crypto_non_dex_target_downgrades_to_info() {
+        // A crypto match on a non-DEX target (asset/lib/manifest) keeps the
+        // YARA_CRYPTO id but the existing non-code auto-triage downgrades it
+        // to Info. (No library-marker retag path remains here.)
         let m = YaraMatch {
             target: "asset:weird.bin".to_string(),
             rule: "aes_ecb_mode".to_string(),
@@ -1924,10 +1812,7 @@ mod tests {
             ],
             matched_strings: vec![],
         };
-        let nss = std::collections::BTreeSet::new();
-        let f = match_to_finding_with_provenance(&m, &nss);
-        // Existing non-code auto-triage downgrades to Info, but keeps the
-        // YARA_CRYPTO id (not LIBRARY_CRYPTO).
+        let f = match_to_finding(&m);
         assert_eq!(f.id, "YARA_CRYPTO");
         assert_eq!(f.severity, droidsaw_common::Severity::Info);
     }

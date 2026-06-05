@@ -707,7 +707,7 @@ impl super::Apk {
     /// Run the crate's built-in YARA rule set (currently the credential
     /// scanner in `rules/credential.yar`) against every matchable artifact
     /// and convert matches into [`Finding`]s via
-    /// [`crate::yara_scan::match_to_finding_with_provenance`].
+    /// [`crate::yara_verify::match_to_finding_verified`].
     ///
     /// ## Pipeline
     ///
@@ -726,8 +726,8 @@ impl super::Apk {
     ///    Non-hermes-string targets coalesce at full-target granularity
     ///    (no shape change vs. the pre-coalesce `(rule, target)` dedup).
     /// 5. **Verifier-aware emit** — `match_to_finding_verified` applies
-    ///    the verifier verdict then delegates to
-    ///    `match_to_finding_with_provenance`.
+    ///    the verifier verdict (severity, id override, reason) then delegates
+    ///    to `match_to_finding`.
     ///
     /// The rule set is compiled lazily on first call and cached in a
     /// `OnceLock`, so repeated audits pay the compile cost only once.
@@ -935,20 +935,13 @@ impl super::Apk {
         }
 
         let mut findings = Vec::new();
-        let empty: std::collections::BTreeSet<crate::yara_scan::LibraryNamespace> =
-            std::collections::BTreeSet::new();
         for ((_rule, coalesce_key), group) in &groups {
-            // Namespaces are keyed by the original DEX target string;
-            // hermes-string / hermes-fallback-raw / asset / manifest
-            // targets all fall through to `empty` because the namespace
-            // pass only populates `dex:<name>` keys.
-            let namespaces = dex_namespaces.get(coalesce_key.as_str()).unwrap_or(&empty);
             // Pick the most-severe member as the representative.
             // `Severity` orders Critical < High < Medium < Low < Info,
             // so the most-severe finding is the `min` by severity.
             let representative = group
                 .iter()
-                .map(|am| crate::yara_verify::match_to_finding_verified(am, namespaces))
+                .map(|am| crate::yara_verify::match_to_finding_verified(am))
                 .min_by_key(|f| f.severity);
             let Some(mut finding) = representative else {
                 continue;

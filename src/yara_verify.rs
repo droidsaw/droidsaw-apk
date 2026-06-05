@@ -11,38 +11,41 @@
 //! callbacks. Unregistered rules pass through unchanged. Verifiers that fire
 //! annotate the match with a `verifier_reason` note in the [`YaraMatch`]
 //! metadata so analysts can see *why* severity changed. The actual
-//! Finding-level severity change happens in `match_to_finding` /
-//! `match_to_finding_with_provenance` downstream — verifiers operate on
-//! `YaraMatch`, not `Finding`, to keep the conversion path in one place.
+//! Finding-level severity change happens in `match_to_finding_verified`
+//! downstream — verifiers operate on `YaraMatch`, not `Finding`, to keep the
+//! conversion path in one place.
 //!
 //! ## Verifier API
 //!
 //! Each [`VerifierFn`] receives a [`VerifierInput`] (match metadata + the
-//! pre-computed library-namespace set for the containing DEX buffer). It
-//! returns a [`VerifierVerdict`]:
+//! pre-computed library-namespace set for the containing DEX buffer + the
+//! per-class cipher-loader relation). It returns a [`VerifierVerdict`]:
 //!
 //! - `Confirm` — no change; finding emits at the rule's declared severity.
-//! - `Downgrade { reason, to }` — reduce severity; `reason` is appended to
-//!   the `detail` field as `; verifier: <reason>`.
+//! - `Downgrade { reason, to, id }` — reduce severity; `reason` is appended to
+//!   the `detail` field as `; verifier: <reason>`; when `id` is `Some`, the
+//!   finding id is overridden (the per-class crypto locality downgrade sets
+//!   `Some("LIBRARY_CRYPTO")`).
 //! - `Dismiss { reason }` — suppress the finding entirely; `reason` is
 //!   logged at trace level if the tracing feature is enabled.
 //!
 //! Verifiers only reduce severity; they never promote a finding higher than
 //! YARA emitted.
 //!
-//! ## Relationship to existing suppression layers
+//! ## Crypto downgrade authority
 //!
-//! - `match_to_finding_with_provenance` (this crate): library-namespace
-//!   reclassification for *crypto* rules. Verifiers are an additional layer
-//!   applied before that function is called.
-//! - `provenance-aware-suppression-layer` (future): pre-detector gate.
-//!   Verifiers are post-detector (after YARA runs, before match→Finding).
+//! The crypto downgrade is decided per-class: `verify_crypto_locality`
+//! resolves which classes load the cipher string (via the DEX `const-string`
+//! xref relation in `VerifierInput.crypto_loaders`) and downgrades only when
+//! every loader is library / framework / third-party code. Byte-presence of a
+//! library type-descriptor marker anywhere in the buffer is NOT sufficient —
+//! a dead marker string cannot move attribution.
 //!
 //! ## Documented verifiers
 //!
 //! | Rule | FP shape | Verifier logic |
 //! |---|---|---|
-//! | `aes_ecb_mode` | CMAC subkey derivation in BouncyCastle | BouncyCastle namespace present → downgrade to Info |
+//! | `aes_ecb_mode` | JCA registration string / library-only loaders | registration → per-class locality (`LIBRARY_CRYPTO` Info) → Confirm |
 //! | `openai_api_key` | Hermes string-pool icon-name concatenation | target is `hermes:` or `hermes-string-table:` tagged → word-boundary gate |
 //! | `aws_secret_access_key` | Asset binary blobs | target is a non-DEX asset with known binary magic extension → dismiss |
 //! | `aws_secret_access_key` | Pre-signed S3 URL | matched bytes contain `X-Amz-Credential=` → downgrade to Low |
@@ -102,6 +105,11 @@ pub enum VerifierVerdict {
         reason: &'static str,
         /// New (lower) severity for the finding.
         to: droidsaw_common::Severity,
+        /// Finding-id override. `None` keeps the match's category-derived id
+        /// (e.g. `YARA_CRYPTO`); `Some(new_id)` replaces it. The per-class
+        /// locality downgrade sets `Some("LIBRARY_CRYPTO")` so genuinely
+        /// library-loaded crypto carries that id, decided per loading class.
+        id: Option<&'static str>,
     },
     /// FP context is conclusive; suppress this finding entirely.
     Dismiss {
@@ -271,21 +279,22 @@ pub struct AnnotatedMatch {
 /// Convert an [`AnnotatedMatch`] into a [`droidsaw_common::Finding`], with
 /// awareness of verifier verdicts.
 ///
-/// This is the verified replacement for `match_to_finding_with_provenance`:
-/// - `Confirm` → delegates to `match_to_finding_with_provenance` unchanged.
-/// - `Downgrade { to, reason }` → delegates, then overrides severity to `to`
-///   and appends `; verifier: <reason>` to the detail string.
+/// - `Confirm` → delegates to `match_to_finding` unchanged.
+/// - `Downgrade { to, reason, id }` → delegates, then overrides severity to
+///   `to`, appends `; verifier: <reason>` to the detail string, and — when
+///   `id` is `Some(new_id)` — replaces the finding id (the per-class locality
+///   downgrade sets `Some("LIBRARY_CRYPTO")`; other downgrades keep `None`).
 ///
 /// `Dismiss` does not appear here: `apply_verifiers` already dropped those
 /// matches.
-pub fn match_to_finding_verified(
-    am: &AnnotatedMatch,
-    namespaces: &std::collections::BTreeSet<LibraryNamespace>,
-) -> droidsaw_common::Finding {
-    let mut finding = crate::yara_scan::match_to_finding_with_provenance(&am.m, namespaces);
-    if let VerifierVerdict::Downgrade { to, reason } = &am.verdict {
+pub fn match_to_finding_verified(am: &AnnotatedMatch) -> droidsaw_common::Finding {
+    let mut finding = crate::yara_scan::match_to_finding(&am.m);
+    if let VerifierVerdict::Downgrade { to, reason, id } = &am.verdict {
         finding.severity = *to;
         finding.detail = format!("{}; verifier: {}", finding.detail, reason);
+        if let Some(new_id) = id {
+            finding.id = (*new_id).to_string();
+        }
     }
     finding
 }
@@ -368,6 +377,7 @@ fn verify_crypto_registration(
         Some(VerifierVerdict::Downgrade {
             reason: "all matched cipher strings are JCA provider-registration, class-name, or denylist strings, not getInstance() usage",
             to: droidsaw_common::Severity::Info,
+            id: None,
         })
     } else {
         None
@@ -479,6 +489,7 @@ fn verify_crypto_locality(input: &VerifierInput<'_>, patterns: &[&str]) -> Optio
         Some(VerifierVerdict::Downgrade {
             reason: "every class loading the cipher string is library / framework / third-party code, not app code",
             to: droidsaw_common::Severity::Info,
+            id: Some("LIBRARY_CRYPTO"),
         })
     }
 }
@@ -487,33 +498,17 @@ fn verify_crypto_locality(input: &VerifierInput<'_>, patterns: &[&str]) -> Optio
 
 /// Verifier for `aes_ecb_mode`.
 ///
-/// FP shape: `Cipher.getInstance("AES")` (or `"AES/ECB/…"`) inside a class
-/// that ships BouncyCastle. BouncyCastle implements AES-ECB as a block cipher
-/// primitive used internally by CMAC, SIV, and CCM modes — flagging it is
-/// noise for the app team.
+/// FP shapes:
+/// - JCA provider-registration / class-name / denylist strings rather than a
+///   `Cipher.getInstance("AES/ECB/…")` transform (registration path).
+/// - AES-ECB loaded only by library / framework / third-party classes, not by
+///   app code (per-class locality path; downgrades to `LIBRARY_CRYPTO` Info).
 ///
-/// Predicate (strictly more specific than the rule):
-/// - The containing DEX buffer has `LibraryNamespace::BouncyCastle` present.
-///
-/// Why namespace presence is sufficient:
-/// - BouncyCastle classes have DEX type descriptors in the form
-///   `Lorg/bouncycastle/…` which `detect_library_namespaces` detects.
-/// - A BouncyCastle-containing DEX with an `aes_ecb_mode` hit is almost
-///   always BouncyCastle's own cipher engine, not app code.
-/// - If the app also ships app-code AES-ECB in the same DEX, the library-
-///   crypto reclassification (`match_to_finding_with_provenance`) already
-///   applies; this verifier is for the case where namespace presence is
-///   detected and the match is specifically the CMAC-primitive shape.
-///
-/// Negative guard (does NOT downgrade):
-/// - `namespaces` is empty (no BouncyCastle present) → Confirm.
+/// Identical structure to the other three crypto verifiers: registration
+/// evidence first, then per-class locality, else Confirm. Attribution is by
+/// who loads the cipher (`crypto_loaders`), not by byte-presence of a library
+/// marker anywhere in the buffer.
 pub fn verify_aes_ecb_mode(input: &VerifierInput<'_>) -> VerifierVerdict {
-    if input.namespaces.contains(&LibraryNamespace::BouncyCastle) {
-        return VerifierVerdict::Downgrade {
-            reason: "AES-ECB in BouncyCastle-containing DEX — used as CMAC/SIV/CCM primitive, not ECB encryption",
-            to: droidsaw_common::Severity::Info,
-        };
-    }
     verify_crypto_registration(input, AES_ECB_PATTERNS)
         .or_else(|| verify_crypto_locality(input, AES_ECB_PATTERNS))
         .unwrap_or(VerifierVerdict::Confirm)
@@ -634,6 +629,7 @@ pub fn verify_openai_api_key(input: &VerifierInput<'_>) -> VerifierVerdict {
             return VerifierVerdict::Downgrade {
                 reason: "sk- pattern in Hermes string-table: cross-boundary icon-name concatenation (body contains hyphen — real OpenAI keys are alphanumeric only)",
                 to: droidsaw_common::Severity::Info,
+                id: None,
             };
         }
     }
@@ -644,6 +640,7 @@ pub fn verify_openai_api_key(input: &VerifierInput<'_>) -> VerifierVerdict {
     VerifierVerdict::Downgrade {
         reason: "sk- pattern in Hermes string-table target: reduced confidence due to string-pool packing (no hyphen in body — review manually)",
         to: droidsaw_common::Severity::Medium,
+        id: None,
     }
 }
 
@@ -712,6 +709,7 @@ pub fn verify_aws_secret_access_key(input: &VerifierInput<'_>) -> VerifierVerdic
             return VerifierVerdict::Downgrade {
                 reason: "aws_secret_access_key match contains X-Amz-Credential= — pre-signed S3 URL parameter, not a raw secret key",
                 to: droidsaw_common::Severity::Low,
+                id: None,
             };
         }
     }
@@ -728,6 +726,7 @@ pub fn verify_aws_secret_access_key(input: &VerifierInput<'_>) -> VerifierVerdic
         return VerifierVerdict::Downgrade {
             reason: "aws_secret_access_key in AWS SDK namespace (software.amazon.awssdk.* / com.amazonaws.*) — AKIA+secret pair is likely a test-vector or example string in SDK source, not a live credential",
             to: droidsaw_common::Severity::Low,
+            id: None,
         };
     }
     VerifierVerdict::Confirm
@@ -797,10 +796,38 @@ mod tests {
 
     // ── aes_ecb_mode ──────────────────────────────────────────────────────
 
-    /// Positive: BouncyCastle present → downgrade to Info.
+    /// Library-only loaders for the AES/ECB cipher string → downgrade to Info
+    /// with the `LIBRARY_CRYPTO` id (per-class attribution; the same path the
+    /// other three crypto verifiers use).
     #[test]
-    fn aes_ecb_mode_bouncycastle_downgrades_to_info() {
+    fn aes_ecb_mode_library_loaders_downgrade_to_library_crypto() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "AES/ECB/PKCS5Padding".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/AESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        let verdict = verify_aes_ecb_mode(&input);
+        assert!(matches!(
+            verdict,
+            VerifierVerdict::Downgrade {
+                to: droidsaw_common::Severity::Info,
+                id: Some("LIBRARY_CRYPTO"),
+                ..
+            }
+        ));
+    }
+
+    /// No loaders / no registration evidence → Confirm (genuine app-code
+    /// AES-ECB). A library type-descriptor marker in `namespaces` alone no
+    /// longer downgrades — attribution is per-class.
+    #[test]
+    fn aes_ecb_mode_marker_namespace_alone_confirms() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        // BouncyCastle namespace present (a marker byte-string in the buffer)
+        // but no class actually loads the cipher → must NOT downgrade.
         let ns = with_bc();
         let loaders = empty_loaders();
         let input = VerifierInput {
@@ -808,30 +835,7 @@ mod tests {
             namespaces: &ns,
             crypto_strings: &[],
             crypto_loaders: &loaders,
-            app_package: None,
-        };
-        let verdict = verify_aes_ecb_mode(&input);
-        matches!(
-            verdict,
-            VerifierVerdict::Downgrade {
-                to: droidsaw_common::Severity::Info,
-                ..
-            }
-        );
-    }
-
-    /// Negative: no BouncyCastle → Confirm (genuine app-code AES-ECB).
-    #[test]
-    fn aes_ecb_mode_no_bouncycastle_confirms() {
-        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
-        let ns = empty_ns();
-        let loaders = empty_loaders();
-        let input = VerifierInput {
-            m: &m,
-            namespaces: &ns,
-            crypto_strings: &[],
-            crypto_loaders: &loaders,
-            app_package: None,
+            app_package: Some("com.foo.app"),
         };
         let verdict = verify_aes_ecb_mode(&input);
         assert!(matches!(verdict, VerifierVerdict::Confirm));
@@ -1210,24 +1214,32 @@ mod tests {
         assert!(out.is_empty(), "dismissed match must be dropped");
     }
 
-    /// Downgraded match appears in output with Downgrade verdict.
+    /// Downgraded match appears in output with Downgrade verdict. The
+    /// downgrade is driven by per-target crypto pool strings that are all
+    /// JCA registration strings (the registration path), threaded through
+    /// `crypto_strings_by_target`.
     #[test]
     fn apply_verifiers_downgrade_appears_in_output() {
         let mut table = VerifierTable::empty();
         table.register("aes_ecb_mode", verify_aes_ecb_mode);
 
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
-        let mut ns_map: std::collections::BTreeMap<
+        let ns_map: std::collections::BTreeMap<
             String,
             std::collections::BTreeSet<LibraryNamespace>,
         > = std::collections::BTreeMap::new();
-        ns_map.insert("dex:classes.dex".to_string(), with_bc());
+        let mut cs_map: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        cs_map.insert(
+            "dex:classes.dex".to_string(),
+            vec!["Alg.Alias.Cipher.AES/ECB/PKCS7Padding".to_string()],
+        );
 
         let out = apply_verifiers(
             std::slice::from_ref(&m),
             &table,
             &ns_map,
-            &empty_cs(),
+            &cs_map,
             &empty_loaders_map(),
             None,
         );
@@ -1236,6 +1248,7 @@ mod tests {
             out[0].verdict,
             VerifierVerdict::Downgrade {
                 to: droidsaw_common::Severity::Info,
+                id: None,
                 ..
             }
         ));
@@ -1387,20 +1400,19 @@ mod tests {
         ));
     }
 
-    /// aes verifier: BouncyCastle namespace path still downgrades even with
-    /// a genuine transform in the pool (the BC path is OR-combined).
+    /// aes verifier: a genuine transform in the pool keeps the match even when
+    /// a BouncyCastle marker is present in `namespaces`. The byte-presence
+    /// downgrade path is gone — only per-class attribution (no loaders here)
+    /// could downgrade, and there are none → Confirm.
     #[test]
-    fn crypto_registration_aes_bouncycastle_path_still_downgrades() {
+    fn crypto_registration_aes_genuine_transform_confirms_with_bc_marker() {
         let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
         let ns = with_bc();
         let cs = vec!["AES/ECB/PKCS5Padding".to_string()];
         let input = crypto_input(&m, &ns, &cs);
         assert!(matches!(
             verify_aes_ecb_mode(&input),
-            VerifierVerdict::Downgrade {
-                to: droidsaw_common::Severity::Info,
-                ..
-            }
+            VerifierVerdict::Confirm
         ));
     }
 
@@ -1501,7 +1513,9 @@ mod tests {
         }
     }
 
-    /// All loaders library/framework/third-party → Downgrade to Info.
+    /// All loaders library/framework/third-party → Downgrade to Info with the
+    /// `LIBRARY_CRYPTO` id override (genuinely library-loaded crypto carries
+    /// that id, decided per loading class).
     #[test]
     fn verify_crypto_locality_all_library_downgrades() {
         let m = make_match("des_weak_cipher", "dex:classes.dex", vec![]);
@@ -1516,6 +1530,7 @@ mod tests {
             verify_crypto_locality(&input, DES_PATTERNS),
             Some(VerifierVerdict::Downgrade {
                 to: droidsaw_common::Severity::Info,
+                id: Some("LIBRARY_CRYPTO"),
                 ..
             })
         ));
@@ -1640,5 +1655,63 @@ mod tests {
             verify_des_weak_cipher(&input),
             VerifierVerdict::Confirm
         ));
+    }
+
+    // ── match_to_finding_verified: id-override + severity application ──────
+
+    /// A locality Downgrade whose loaders are all library code produces a
+    /// Finding with `id == "LIBRARY_CRYPTO"` at `Info` (the per-class
+    /// downgrade's `id: Some("LIBRARY_CRYPTO")` override applied through
+    /// `match_to_finding_verified`).
+    #[test]
+    fn match_to_finding_verified_locality_downgrade_sets_library_crypto_id() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "AES/ECB/PKCS5Padding".to_string(),
+            vec!["Lorg/bouncycastle/crypto/engines/AESEngine;".to_string()],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        let verdict = verify_aes_ecb_mode(&input);
+        let am = AnnotatedMatch {
+            m: m.clone(),
+            verdict,
+        };
+        let f = match_to_finding_verified(&am);
+        assert_eq!(f.id, "LIBRARY_CRYPTO");
+        assert_eq!(f.severity, droidsaw_common::Severity::Info);
+        assert!(
+            f.detail.contains("verifier:"),
+            "detail must carry the verifier reason; got: {:?}",
+            f.detail
+        );
+    }
+
+    /// A first-party loader keeps the crypto match: the verifier Confirms, so
+    /// `match_to_finding_verified` emits `YARA_CRYPTO` at the rule severity
+    /// (Critical) with no id override.
+    #[test]
+    fn match_to_finding_verified_first_party_loader_keeps_yara_crypto() {
+        let m = make_match("aes_ecb_mode", "dex:classes.dex", vec![]);
+        let ns = empty_ns();
+        let mut loaders = empty_loaders();
+        loaders.insert(
+            "AES/ECB/PKCS5Padding".to_string(),
+            vec![
+                "Lorg/bouncycastle/crypto/engines/AESEngine;".to_string(),
+                "Lcom/foo/app/Crypto;".to_string(),
+            ],
+        );
+        let input = locality_input(&m, &ns, &loaders, Some("com.foo.app"));
+        let verdict = verify_aes_ecb_mode(&input);
+        assert!(matches!(verdict, VerifierVerdict::Confirm));
+        let am = AnnotatedMatch {
+            m: m.clone(),
+            verdict,
+        };
+        let f = match_to_finding_verified(&am);
+        assert_eq!(f.id, "YARA_CRYPTO");
+        assert_eq!(f.severity, droidsaw_common::Severity::Critical);
     }
 }

@@ -1,34 +1,33 @@
-//! Calibration tests for `audit_bundled_yara` library-namespace gating
-//! (`detector-yara-crypto-rules-library-noise`).
+//! Evasion-regression + calibration tests for `audit_bundled_yara` crypto
+//! downgrade.
 //!
-//! Without the guard: every non-trivial app produces 20-40 YARA crypto rule hits
-//! at Critical/High because BouncyCastle, AWS SDK, JOSE, Crashlytics,
-//! Stripe, Jasypt all ship JCA cipher suites that match
-//! `aes_ecb_mode` / `rc4_rc2_weak_cipher` / `des_weak_cipher` /
-//! `pkcs1_v1_5_rsa` / `custom_prng`. App teams can't remediate
-//! library-internal cipher choices; the Critical/High emissions are
-//! noise that drowns out real findings.
+//! The crypto downgrade is decided by per-class attribution: a YARA crypto-rule
+//! hit downgrades to `LIBRARY_CRYPTO` Info only when every class that LOADS the
+//! cipher string (via the DEX `const-string` xref relation) is library /
+//! framework / third-party code, not app code. Byte-presence of a library
+//! type-descriptor marker anywhere in the DEX buffer is NOT sufficient — that
+//! was a spoofable evasion vector (a dead `Lorg/bouncycastle/` string flipped
+//! AES-ECB Critical→Info regardless of who actually used the cipher).
 //!
-//! With the guard: when a YARA crypto-rule hit lands in a DEX whose byte
-//! buffer also contains a known third-party-library type-descriptor
-//! marker (e.g. `Lorg/bouncycastle/`), the finding is re-tagged from
-//! `YARA_CRYPTO` (Critical/High per rule severity) to `LIBRARY_CRYPTO`
-//! (Info), with the library named in the detail string.
+//! These synthetic DEXes carry markers + cipher strings in raw bytes only, with
+//! no parseable string-pool / class table, so the xref build finds no loader for
+//! the cipher string. Under per-class attribution that means "no attribution
+//! evidence → keep the match": the finding stays `YARA_CRYPTO` at the rule's
+//! stated severity. The marker bytes cannot move attribution.
 //!
-//! Three acceptance shapes:
+//! Shapes:
 //!
-//! 1. **Negative shape** (`vendor_crypto_bug_still_flags_critical`) —
-//!    a synthetic `com.example.crypto.WeakAesEcb` DEX with `"AES/ECB"`
-//!    and NO library namespace markers must STILL emit YARA_CRYPTO at
-//!    Critical. This ensures app-vendor crypto bugs aren't suppressed.
-//! 2. **Positive shape** (`bouncycastle_crypto_downgrades_to_library_crypto`,
-//!    `crashlytics_crypto_downgrades_to_library_crypto`) — a synthetic
-//!    DEX with `"AES/ECB"` AND a library marker emits `LIBRARY_CRYPTO`
-//!    at Info instead of `YARA_CRYPTO` at Critical. Detail string names
-//!    the library so analysts can audit the gating decision.
-//! 3. **Multi-library shape** (`multiple_namespaces_listed_in_detail`) —
-//!    when several allowlist namespaces are present in the same DEX,
-//!    the detail string lists all of them in stable BTreeSet order.
+//! 1. **Vendor-bug shape** (`vendor_crypto_bug_still_flags_critical`) —
+//!    a synthetic vendor DEX with `"AES/ECB"` and NO library marker STILL
+//!    emits YARA_CRYPTO at Critical. App-vendor crypto bugs aren't suppressed.
+//! 2. **Evasion-regression shape**
+//!    (`marker_alone_does_not_downgrade_bouncycastle`,
+//!    `marker_alone_does_not_downgrade_crashlytics`,
+//!    `multiple_markers_alone_do_not_downgrade`) — a DEX with a library marker
+//!    byte-string but NO class loading the cipher must NOT downgrade: it stays
+//!    `YARA_CRYPTO` at the rule severity, and there is NO `LIBRARY_CRYPTO`.
+//!    This pins the evasion fix (marker-presence alone is no longer authority).
+//! 3. **Non-DEX boundary** (`non_dex_target_unaffected_by_namespace_gate`).
 //!
 //! Reference idiom: `low_string_ratio_r8_fp.rs::synth_apk_with_dex`
 //! (fabricate a minimal DEX with controlled byte content + wrap in a
@@ -157,14 +156,17 @@ fn vendor_crypto_bug_still_flags_critical() {
     );
 }
 
-// ───────── acceptance gate 3 (positive): bouncycastle re-tag ────────────
+// ───────── evasion regression: marker bytes alone must NOT downgrade ─────
 
 #[test]
-fn bouncycastle_crypto_downgrades_to_library_crypto() {
-    // A DEX that ships BouncyCastle: `Lorg/bouncycastle/` marker present
-    // alongside the same `"AES/ECB"` string. The finding must be re-tagged
-    // from `YARA_CRYPTO` to `LIBRARY_CRYPTO` Info, with BouncyCastle named
-    // in the detail string.
+fn marker_alone_does_not_downgrade_bouncycastle() {
+    // Evasion regression (PoC: appending a dead `Lorg/bouncycastle/` string
+    // used to flip AES-ECB Critical→Info). The DEX carries a BouncyCastle
+    // type-descriptor marker AND the `"AES/ECB"` cipher string in raw bytes,
+    // but NO parseable class loads the cipher — so per-class attribution finds
+    // no loader and KEEPS the match. Marker-presence alone is no longer the
+    // crypto-downgrade authority: the finding must stay YARA_CRYPTO at the
+    // rule severity, with NO LIBRARY_CRYPTO emitted.
     let mut extra = Vec::new();
     extra.extend_from_slice(b"Lorg/bouncycastle/crypto/engines/AESEngine;");
     extra.extend_from_slice(b"\x00AES/ECB/PKCS5Padding\x00");
@@ -182,49 +184,31 @@ fn bouncycastle_crypto_downgrades_to_library_crypto() {
         .collect();
 
     assert!(
-        yara_crypto.is_empty(),
-        "BouncyCastle-shipping DEX must NOT emit YARA_CRYPTO Critical \
-         (acceptance gate 3 positive case); got: {:?}",
-        yara_crypto
+        library_crypto.is_empty(),
+        "marker bytes with no loader must NOT downgrade to LIBRARY_CRYPTO \
+         (evasion fix); got: {:?}",
+        library_crypto
             .iter()
             .map(|f| (&f.id, f.severity, &f.detail))
             .collect::<Vec<_>>(),
     );
-    assert!(
-        !library_crypto.is_empty(),
-        "BouncyCastle-shipping DEX must emit LIBRARY_CRYPTO Info; got \
-         findings: {:?}",
-        findings
-            .iter()
-            .map(|f| (&f.id, f.severity))
-            .collect::<Vec<_>>(),
-    );
-
-    // Severity downgraded; BouncyCastle named in detail.
-    let bc = library_crypto
+    let aes = yara_crypto
         .iter()
-        .find(|f| f.detail.contains("BouncyCastle"))
-        .expect("LIBRARY_CRYPTO detail must name BouncyCastle");
-    assert_eq!(bc.severity, droidsaw_common::Severity::Info);
-    assert!(
-        bc.detail.contains("aes_ecb_mode"),
-        "detail must preserve the original rule name for analyst trace; \
-         got: {:?}",
-        bc.detail,
-    );
-    assert!(
-        bc.detail.contains("namespace presence"),
-        "detail must include the `namespace presence` provenance breadcrumb; \
-         got: {:?}",
-        bc.detail,
+        .find(|f| f.detail.contains("aes_ecb_mode"))
+        .expect("AES/ECB DEX must still emit a YARA_CRYPTO aes_ecb_mode finding");
+    assert_eq!(
+        aes.severity,
+        droidsaw_common::Severity::Critical,
+        "marker-with-no-loader must keep aes_ecb_mode at Critical; got: {:?}",
+        aes.severity,
     );
 }
 
 #[test]
-fn crashlytics_crypto_downgrades_to_library_crypto() {
-    // Modern Firebase Crashlytics (com.google.firebase.crashlytics.*).
-    // Same shape as BouncyCastle test but with a different marker so we
-    // catch a regression that hard-codes only one library.
+fn marker_alone_does_not_downgrade_crashlytics() {
+    // Same evasion regression with a different library marker (Firebase
+    // Crashlytics) and the `DES/ECB` cipher string. No class loads the cipher
+    // → kept at the des_weak_cipher rule severity (High); NO LIBRARY_CRYPTO.
     let mut extra = Vec::new();
     extra.extend_from_slice(b"Lcom/google/firebase/crashlytics/internal/common/CrashlyticsCore;");
     extra.extend_from_slice(b"\x00DES/ECB\x00"); // matches des_weak_cipher $des2
@@ -242,19 +226,20 @@ fn crashlytics_crypto_downgrades_to_library_crypto() {
         .collect();
 
     assert!(
-        yara_crypto.is_empty(),
-        "Firebase-Crashlytics DEX must NOT emit YARA_CRYPTO; got: {:?}",
-        yara_crypto
-            .iter()
-            .map(|f| (&f.id, f.severity))
-            .collect::<Vec<_>>(),
-    );
-    assert!(
-        library_crypto
-            .iter()
-            .any(|f| f.detail.contains("Firebase Crashlytics")),
-        "expected LIBRARY_CRYPTO detail to name Firebase Crashlytics; got: {:?}",
+        library_crypto.is_empty(),
+        "Crashlytics marker bytes with no loader must NOT downgrade to \
+         LIBRARY_CRYPTO (evasion fix); got: {:?}",
         library_crypto.iter().map(|f| &f.detail).collect::<Vec<_>>(),
+    );
+    let des = yara_crypto
+        .iter()
+        .find(|f| f.detail.contains("des_weak_cipher"))
+        .expect("DES/ECB DEX must still emit a YARA_CRYPTO des_weak_cipher finding");
+    assert_eq!(
+        des.severity,
+        droidsaw_common::Severity::High,
+        "marker-with-no-loader must keep des_weak_cipher at High; got: {:?}",
+        des.severity,
     );
 }
 
@@ -328,13 +313,14 @@ fn vendor_desede_variant_flags_yara_crypto_high() {
     );
 }
 
-// ───────── acceptance gate 3 (multi-library): multiple namespaces listed ─
+// ───────── evasion regression (multi-marker): still no downgrade ────────
 
 #[test]
-fn multiple_namespaces_listed_in_detail() {
-    // Buffer contains markers for three libraries. The detail string must
-    // list ALL of them in stable BTreeSet order — not just the first
-    // matched, not in arbitrary order.
+fn multiple_markers_alone_do_not_downgrade() {
+    // Several library marker byte-strings in one DEX still do not downgrade
+    // when no class loads the cipher. Marker count is irrelevant — attribution
+    // is per loading class, and there is no loader here. The finding must stay
+    // YARA_CRYPTO at the rule severity, with NO LIBRARY_CRYPTO emitted.
     let mut extra = Vec::new();
     extra.extend_from_slice(b"Lorg/bouncycastle/crypto/engines/AESEngine;");
     extra.extend_from_slice(b"Lcom/amazonaws/services/kms/AWSKMSClient;");
@@ -347,47 +333,30 @@ fn multiple_namespaces_listed_in_detail() {
     let apk = Apk::parse(&path).expect("parse");
     let findings = apk.audit_security();
 
+    let yara_crypto: Vec<_> = findings.iter().filter(|f| f.id == "YARA_CRYPTO").collect();
     let library_crypto: Vec<_> = findings
         .iter()
         .filter(|f| f.id == "LIBRARY_CRYPTO")
         .collect();
-    assert!(
-        !library_crypto.is_empty(),
-        "multi-library AES/ECB DEX must emit LIBRARY_CRYPTO; got: {:?}",
-        findings.iter().map(|f| &f.id).collect::<Vec<_>>(),
-    );
 
-    // BTreeSet enum-variant order: BouncyCastle (0), AwsSdkJavaV1 (2),
-    // StripeAndroid (6) — comma-separated in declaration order.
-    let f = &library_crypto[0];
     assert!(
-        f.detail.contains("BouncyCastle"),
-        "expected BouncyCastle in detail; got: {:?}",
-        f.detail
+        library_crypto.is_empty(),
+        "multiple marker byte-strings with no loader must NOT downgrade to \
+         LIBRARY_CRYPTO (evasion fix); got: {:?}",
+        library_crypto
+            .iter()
+            .map(|f| (&f.id, f.severity, &f.detail))
+            .collect::<Vec<_>>(),
     );
-    assert!(
-        f.detail.contains("AWS SDK for Java v1"),
-        "expected AWS SDK for Java v1 in detail; got: {:?}",
-        f.detail
-    );
-    assert!(
-        f.detail.contains("Stripe Android SDK"),
-        "expected Stripe Android SDK in detail; got: {:?}",
-        f.detail
-    );
-
-    // Stable comma-separated order — BouncyCastle precedes AWS precedes
-    // Stripe per BTreeSet iteration over the enum's declared variants.
-    let bc_idx = f.detail.find("BouncyCastle").expect("BouncyCastle present");
-    let aws_idx = f.detail.find("AWS SDK").expect("AWS SDK present");
-    let stripe_idx = f.detail.find("Stripe Android").expect("Stripe present");
-    assert!(
-        bc_idx < aws_idx && aws_idx < stripe_idx,
-        "library list must appear in stable BTreeSet order \
-         (BouncyCastle < AwsSdkJavaV1 < StripeAndroid); got order \
-         indices BouncyCastle={bc_idx} AWS={aws_idx} Stripe={stripe_idx} \
-         in detail: {:?}",
-        f.detail,
+    let aes = yara_crypto
+        .iter()
+        .find(|f| f.detail.contains("aes_ecb_mode"))
+        .expect("multi-marker AES/ECB DEX must still emit YARA_CRYPTO aes_ecb_mode");
+    assert_eq!(
+        aes.severity,
+        droidsaw_common::Severity::Critical,
+        "multi-marker-with-no-loader must keep aes_ecb_mode at Critical; got: {:?}",
+        aes.severity,
     );
 }
 
