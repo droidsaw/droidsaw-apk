@@ -142,6 +142,9 @@ impl Default for VerifierTable {
         t.register("rsa_no_padding", verify_rsa_no_padding);
         t.register("rc4_rc2_weak_cipher", verify_rc4_rc2_weak_cipher);
         t.register("des_weak_cipher", verify_des_weak_cipher);
+        t.register("pkcs1_v1_5_rsa", verify_pkcs1_v1_5_rsa);
+        t.register("custom_prng", verify_custom_prng);
+        t.register("blowfish_weak_cipher", verify_blowfish_weak_cipher);
         t.register("openai_api_key", verify_openai_api_key);
         t.register("aws_secret_access_key", verify_aws_secret_access_key);
         t
@@ -533,6 +536,12 @@ const RSA_NO_PADDING_PATTERNS: &[&str] = &["RSA/ECB/NoPadding", "RSA/NONE/NoPadd
 const RC4_RC2_PATTERNS: &[&str] = &["RC4", "RC2", "ARCFOUR"];
 /// Cipher substrings for the `des_weak_cipher` rule (mirror `rules/crypto.yar`).
 const DES_PATTERNS: &[&str] = &["DES/ECB", "DES/CBC", "DESede"];
+/// Cipher substrings for the `pkcs1_v1_5_rsa` rule (mirror `rules/crypto.yar`).
+const PKCS1_PATTERNS: &[&str] = &["RSA/ECB/PKCS1Padding", "RSA/NONE/PKCS1Padding"];
+/// Cipher substrings for the `custom_prng` rule (mirror `rules/crypto.yar`).
+const SHA1PRNG_PATTERNS: &[&str] = &["SHA1PRNG"];
+/// Cipher substrings for the `blowfish_weak_cipher` rule (mirror `rules/crypto.yar`).
+const BLOWFISH_PATTERNS: &[&str] = &["Blowfish"];
 
 /// Verifier for `rsa_no_padding`. Downgrades to Info when every cipher-bearing
 /// pool string for the match's DEX target is a JCA registration/class-name/
@@ -559,6 +568,32 @@ pub fn verify_rc4_rc2_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict 
 pub fn verify_des_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
     verify_crypto_registration(input, DES_PATTERNS)
         .or_else(|| verify_crypto_locality(input, DES_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Verifier for `pkcs1_v1_5_rsa`. Downgrades to Info (LIBRARY_CRYPTO when
+/// library-loaded) when every cipher-bearing pool string for the match's DEX
+/// target is a JCA registration/class-name/denylist string or is loaded only by
+/// library/framework/third-party classes rather than app code.
+pub fn verify_pkcs1_v1_5_rsa(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, PKCS1_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, PKCS1_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Verifier for `custom_prng` (SHA1PRNG). Downgrades to Info (LIBRARY_CRYPTO when
+/// library-loaded) by the same registration → per-class locality path.
+pub fn verify_custom_prng(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, SHA1PRNG_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, SHA1PRNG_PATTERNS))
+        .unwrap_or(VerifierVerdict::Confirm)
+}
+
+/// Verifier for `blowfish_weak_cipher`. Downgrades to Info (LIBRARY_CRYPTO when
+/// library-loaded) by the same registration → per-class locality path.
+pub fn verify_blowfish_weak_cipher(input: &VerifierInput<'_>) -> VerifierVerdict {
+    verify_crypto_registration(input, BLOWFISH_PATTERNS)
+        .or_else(|| verify_crypto_locality(input, BLOWFISH_PATTERNS))
         .unwrap_or(VerifierVerdict::Confirm)
 }
 
@@ -1254,8 +1289,8 @@ mod tests {
         ));
     }
 
-    /// Default table has the documented verifiers registered, including the
-    /// four crypto-context verifiers.
+    /// Default table has the documented verifiers registered, including all
+    /// seven crypto-context verifiers.
     #[test]
     fn verifier_table_default_has_documented_verifiers() {
         let table = VerifierTable::default();
@@ -1263,6 +1298,9 @@ mod tests {
         assert!(table.get("rsa_no_padding").is_some());
         assert!(table.get("rc4_rc2_weak_cipher").is_some());
         assert!(table.get("des_weak_cipher").is_some());
+        assert!(table.get("pkcs1_v1_5_rsa").is_some());
+        assert!(table.get("custom_prng").is_some());
+        assert!(table.get("blowfish_weak_cipher").is_some());
         assert!(table.get("openai_api_key").is_some());
         assert!(table.get("aws_secret_access_key").is_some());
         // Unregistered rules return None
@@ -1655,6 +1693,63 @@ mod tests {
             verify_des_weak_cipher(&input),
             VerifierVerdict::Confirm
         ));
+    }
+
+    /// The three Medium crypto rules route through the same registration →
+    /// per-class locality path: library-only loaders → Downgrade to Info with
+    /// the LIBRARY_CRYPTO id; a first-party loader keeps the match.
+    #[test]
+    fn medium_rules_locality_library_downgrades_first_party_keeps() {
+        let cases = [
+            (
+                "blowfish_weak_cipher",
+                "Blowfish",
+                "Lorg/bouncycastle/crypto/engines/BlowfishEngine;",
+                verify_blowfish_weak_cipher as fn(&VerifierInput<'_>) -> VerifierVerdict,
+            ),
+            (
+                "custom_prng",
+                "SHA1PRNG",
+                "Lorg/conscrypt/OpenSSLRandom;",
+                verify_custom_prng as fn(&VerifierInput<'_>) -> VerifierVerdict,
+            ),
+            (
+                "pkcs1_v1_5_rsa",
+                "RSA/ECB/PKCS1Padding",
+                "Lorg/bouncycastle/jcajce/provider/asymmetric/rsa/CipherSpi;",
+                verify_pkcs1_v1_5_rsa as fn(&VerifierInput<'_>) -> VerifierVerdict,
+            ),
+        ];
+        for (rule, cipher, lib_class, verify) in cases {
+            let m = make_match(rule, "dex:classes.dex", vec![]);
+            let ns = empty_ns();
+            // library-only loader → Downgrade to LIBRARY_CRYPTO Info
+            let mut lib = empty_loaders();
+            lib.insert(cipher.to_string(), vec![lib_class.to_string()]);
+            let input = locality_input(&m, &ns, &lib, Some("com.foo.app"));
+            assert!(
+                matches!(
+                    verify(&input),
+                    VerifierVerdict::Downgrade {
+                        to: droidsaw_common::Severity::Info,
+                        id: Some("LIBRARY_CRYPTO"),
+                        ..
+                    }
+                ),
+                "{rule}: library-only loader must downgrade to LIBRARY_CRYPTO Info"
+            );
+            // first-party loader → keep
+            let mut fp = empty_loaders();
+            fp.insert(
+                cipher.to_string(),
+                vec!["Lcom/foo/app/Crypto;".to_string()],
+            );
+            let input_fp = locality_input(&m, &ns, &fp, Some("com.foo.app"));
+            assert!(
+                matches!(verify(&input_fp), VerifierVerdict::Confirm),
+                "{rule}: first-party loader must keep the match"
+            );
+        }
     }
 
     // ── match_to_finding_verified: id-override + severity application ──────

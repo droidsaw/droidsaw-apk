@@ -776,6 +776,10 @@ impl super::Apk {
             "DES/ECB",
             "DES/CBC",
             "DESede",
+            "RSA/ECB/PKCS1Padding",
+            "RSA/NONE/PKCS1Padding",
+            "SHA1PRNG",
+            "Blowfish",
         ];
         let mut dex_crypto_strings: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
