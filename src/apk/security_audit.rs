@@ -139,6 +139,13 @@ impl super::Apk {
             }
         }
 
+        // 1a. AXML structural findings (non-canonical header size / attribute
+        // stride, string-pool OOB, …). `BinaryXml::decode` detects these but
+        // `decode_manifest` drops them; surface them here so a manifest
+        // malformation the parser caught actually reaches audit output. The
+        // audit-layer severity filter handles any diagnostic-noise ids.
+        findings.extend(self.axml_structural_findings());
+
         // 1b. Signer-cert-org allowlist gate. The H.5 NO_LAUNCHER
         // heuristic in `manifest.rs` is signer-unaware by design (the
         // Manifest module never sees the v1 signing cert). When the

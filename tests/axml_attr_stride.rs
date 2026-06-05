@@ -17,7 +17,10 @@
     reason = "Test harness — hand-rolled AXML wire bytes from small literal sizes; panics surface as test failures."
 )]
 
+use droidsaw_apk::Apk;
 use droidsaw_apk::binary_xml::{AXML_NON_CANONICAL_ATTR_STRIDE, BinaryXml};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 const CHUNK_AXML: u32 = 0x0008_0003;
 const CHUNK_STRING_POOL: u16 = 0x0001;
@@ -172,3 +175,33 @@ fn attribute_recovered_at_non_canonical_stride() {
         "the attribute must be recovered with the correct value when read at the declared 24-byte stride (matching the device), not the hardcoded 20",
     );
 }
+
+/// End-to-end audit-wire regression: a non-canonical AXML packaged as
+/// `AndroidManifest.xml` in a real APK surfaces the AXML finding in
+/// `Apk::audit_security()` output — proving Phase 2 (the structural
+/// findings reach audit, not just `BinaryXml::findings`).
+#[test]
+fn axml_structural_finding_reaches_audit_security_output() {
+    use std::io::Write as _;
+    let manifest = axml(
+        [string_pool(&["e"]), start_element(20, 24, 0, &[]), end_element(0)].concat(),
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("non-canonical-stride.apk");
+    {
+        let f = std::fs::File::create(&path).expect("create apk");
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("AndroidManifest.xml", SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
+            .expect("start manifest entry");
+        zw.write_all(&manifest).expect("write manifest");
+        zw.finish().expect("finish zip");
+    }
+    let apk = Apk::parse(&path).expect("minimal APK with a non-canonical manifest parses");
+    let findings = apk.audit_security();
+    assert!(
+        findings.iter().any(|f| f.id == AXML_NON_CANONICAL_ATTR_STRIDE),
+        "AXML_NON_CANONICAL_ATTR_STRIDE must reach audit_security() output (Phase 2 audit-wire), not be dropped at decode_manifest; got ids: {:?}",
+        findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>()
+    );
+}
+

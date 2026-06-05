@@ -696,6 +696,36 @@ impl Apk {
         })
     }
 
+    /// AXML structural findings observed while decoding the manifest —
+    /// non-canonical header size / attribute stride, string-pool OOB, etc.
+    /// (`AXML_*` ids from `binary_xml.rs`). `BinaryXml::decode` emits these,
+    /// but [`Self::decode_manifest`] returns only the parsed `Manifest` and
+    /// drops them; the audit pipeline surfaces them through this accessor so
+    /// a manifest malformation the parser detected actually reaches audit
+    /// output. APK path only — the AAB protobuf manifest carries no AXML
+    /// wire structure.
+    ///
+    /// Reads the findings straight off `BinaryXml::decode_with_config`
+    /// rather than `from_binary_xml_with_config`, because the latter builds
+    /// a `Manifest` and returns `Err` (dropping the findings) when the root
+    /// is not `<manifest>` — exactly the malformed shapes these findings
+    /// flag. Lenient mode so an unknown-chunk manifest (e.g. the DexGuard
+    /// `0x0104` marker) still surfaces the structural findings it recovered.
+    #[must_use]
+    pub fn axml_structural_findings(&self) -> Vec<crate::manifest::Finding> {
+        let Some(raw) = self.manifest_raw.as_ref() else {
+            return Vec::new();
+        };
+        droidsaw_common::diag::with_input_hash(&self.input_hash, || {
+            crate::binary_xml::BinaryXml::decode_with_config(
+                raw,
+                &crate::config::ParseConfig::lenient(),
+            )
+            .map(|xml| xml.findings)
+            .unwrap_or_default()
+        })
+    }
+
     /// Parse an Android App Bundle (`.aab`). **MVP scope:** reads
     /// `base/manifest/AndroidManifest.xml` (protobuf `XmlNode` → decoded
     /// tree), extracts `base/dex/classes*.dex`, and flags the container
