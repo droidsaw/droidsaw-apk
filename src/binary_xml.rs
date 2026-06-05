@@ -143,6 +143,18 @@ const CHUNK_CDATA: u16 = 0x0104;
 /// continues with the declared value even when this Finding is emitted.
 pub const AXML_NON_CANONICAL_HEADER_SIZE: &str = "AXML_NON_CANONICAL_HEADER_SIZE";
 
+/// String-id of the Finding emitted when a `START_ELEMENT`'s attribute
+/// extent declares a non-canonical `attributeStart` or `attributeSize`
+/// (AOSP canonical: both `0x14` / 20). Android's `PackageParser` walks
+/// attribute records by the declared `attributeSize` stride and reads the
+/// first record at the declared `attributeStart`; apktool/jadx/androguard
+/// hardcode 20, so a crafted stride desyncs the analyst's attribute view
+/// from what the device installs (attribute-stride hiding — Cleafy
+/// "Malfixer" anti-analysis class, CWE-436). Lenient-parse contract:
+/// droidsaw honors the declared stride (matching the device) so the
+/// recovered attribute set equals the device's, and emits this Finding.
+pub const AXML_NON_CANONICAL_ATTR_STRIDE: &str = "AXML_NON_CANONICAL_ATTR_STRIDE";
+
 /// String-id of the Finding emitted when an AXML attribute or element
 /// references a string-pool index that lies past the end of the resolved
 /// string pool. Without this Finding, an OOB index surfaces as a silent
@@ -646,12 +658,15 @@ impl BinaryXml {
                             })?;
                     // attrExt body: ns(4) + name(4) + attributeStart(2) +
                     // attributeSize(2) + attributeCount(2) + idIndex(2) +
-                    // classIndex(2) + styleIndex(2) = 20 bytes. The first
-                    // attribute record begins at body_start + 20 in
-                    // canonical AXML; reading the attributeStart field to
-                    // honor non-canonical body layouts is not currently
-                    // implemented.
+                    // classIndex(2) + styleIndex(2) = 20 bytes — always
+                    // present, to read the eight fields. The first attribute
+                    // record begins at body_start + the declared
+                    // `attributeStart` and records are strided by the
+                    // declared `attributeSize`; both are honored below
+                    // (matching `PackageParser`), with a Finding when either
+                    // deviates from the AOSP-canonical 20.
                     const ATTREXT_FIXED_SIZE: usize = 20;
+                    const CANONICAL_ATTR_STRIDE: usize = 20;
                     let body_end = body_start.checked_add(ATTREXT_FIXED_SIZE).ok_or(
                         ApkError::ArithmeticOverflow {
                             layer: ParseLayer::AndroidXml,
@@ -680,6 +695,58 @@ impl BinaryXml {
                         let name_idx = read_u32_ax(data, name_off)?;
                         let attr_count = usize::from(read_u16_ax(data, attr_count_off)?);
 
+                        // Honor the declared attributeStart/attributeSize.
+                        // PackageParser reads the first attribute record at
+                        // `attributeStart` and strides records by
+                        // `attributeSize`; forward parsers (apktool/jadx/
+                        // androguard) hardcode 20, so a crafted value desyncs
+                        // their attribute view from the device's. Both fields
+                        // sit inside the 20-byte attrExt body already bounded
+                        // by `body_end <= chunk_end`.
+                        let attr_start_off =
+                            body_start
+                                .checked_add(8)
+                                .ok_or(ApkError::ArithmeticOverflow {
+                                    layer: ParseLayer::AndroidXml,
+                                    context: "axml: attributeStart offset (body + 8)",
+                                })?;
+                        let attr_size_off =
+                            body_start
+                                .checked_add(10)
+                                .ok_or(ApkError::ArithmeticOverflow {
+                                    layer: ParseLayer::AndroidXml,
+                                    context: "axml: attributeSize offset (body + 10)",
+                                })?;
+                        let attr_start = usize::from(read_u16_ax(data, attr_start_off)?);
+                        let attr_size = usize::from(read_u16_ax(data, attr_size_off)?);
+                        if attr_start != CANONICAL_ATTR_STRIDE
+                            || attr_size != CANONICAL_ATTR_STRIDE
+                        {
+                            findings.push(
+                                Finding::new(
+                                    AXML_NON_CANONICAL_ATTR_STRIDE,
+                                    Layer::Apk,
+                                    Severity::Medium,
+                                    format!(
+                                        "AXML START_ELEMENT declared attributeStart={attr_start}, attributeSize={attr_size}; expected {CANONICAL_ATTR_STRIDE} for both — attribute-stride hiding desyncs forward parsers (apktool/jadx/androguard hardcode 20) from PackageParser (CWE-436)"
+                                    ),
+                                )
+                                .with_source(Source::Manifest)
+                                .with_extra(format!(
+                                    "attributeStart={attr_start};attributeSize={attr_size};expected={CANONICAL_ATTR_STRIDE};offset={pos}"
+                                )),
+                            );
+                        }
+                        // First attribute record at the declared
+                        // `attributeStart` (canonically == body_end).
+                        let first_attr_off =
+                            body_start
+                                .checked_add(attr_start)
+                                .ok_or(ApkError::ArithmeticOverflow {
+                                    layer: ParseLayer::AndroidXml,
+                                    context: "axml: first attribute offset (body_start + attributeStart)",
+                                })?;
+
                         let namespace = if ns_idx < 0 {
                             // -1 sentinel: element has no namespace prefix.
                             String::new()
@@ -707,14 +774,15 @@ impl BinaryXml {
 
                         let mut attributes = Vec::with_capacity(attr_count);
                         for a in 0..attr_count {
-                            let stride = a.checked_mul(20).ok_or(ApkError::ArithmeticOverflow {
-                                layer: ParseLayer::AndroidXml,
-                                context: "axml: attribute stride (a * 20)",
-                            })?;
-                            let attr_off = body_end.checked_add(stride).ok_or(
+                            let stride =
+                                a.checked_mul(attr_size).ok_or(ApkError::ArithmeticOverflow {
+                                    layer: ParseLayer::AndroidXml,
+                                    context: "axml: attribute stride (a * attributeSize)",
+                                })?;
+                            let attr_off = first_attr_off.checked_add(stride).ok_or(
                                 ApkError::ArithmeticOverflow {
                                     layer: ParseLayer::AndroidXml,
-                                    context: "axml: attribute offset (body_end + a * 20)",
+                                    context: "axml: attribute offset (first_attr_off + a * attributeSize)",
                                 },
                             )?;
                             let attr_end =

@@ -493,17 +493,50 @@ pub fn naive_parse_axml(data: &[u8]) -> Result<AxmlParseShape, AxmlOracleError> 
                     declared: chunk_size,
                     remaining: scope_end.saturating_sub(cursor),
                 })?;
-                // Production caps attr_count by chunk_end: each attr is
-                // 20 bytes after body_end (body + 20 attrExt fields).
-                // Mirror: cap declared attr_count by what physically fits.
-                let attrext_size: usize = 20;
-                let body_end = body.saturating_add(attrext_size);
-                let attrs_fit_raw = chunk_end
-                    .saturating_sub(body_end as u64)
-                    .saturating_div(20)
-                    .min(u64::from(u16::MAX));
-                let attrs_fit: u16 = u16::try_from(attrs_fit_raw).unwrap_or(u16::MAX);
-                let attr_count_capped = core::cmp::min(attr_count, attrs_fit);
+                // Mirror production (binary_xml.rs): honor the declared
+                // attributeStart (offset 8) and attributeSize (offset 10).
+                // The first attribute record sits at `body + attributeStart`
+                // and records are strided by `attributeSize`; production reads
+                // a record only while `attr_off + 20 <= chunk_end`, breaking
+                // on the first that does not fit. Both fields are inside the
+                // 20-byte attrExt body already proven present by `body_fits`.
+                let attr_start = usize::from(
+                    read_le_u16(
+                        data,
+                        body.checked_add(8).ok_or(AxmlOracleError::ArithmeticOverflow {
+                            context: "attr_start_off",
+                        })?,
+                    )
+                    .ok_or(AxmlOracleError::ElementChunkBody {
+                        offset: cursor,
+                        declared: chunk_size,
+                        remaining: scope_end.saturating_sub(cursor),
+                    })?,
+                );
+                let attr_size = usize::from(
+                    read_le_u16(
+                        data,
+                        body.checked_add(10).ok_or(AxmlOracleError::ArithmeticOverflow {
+                            context: "attr_size_off",
+                        })?,
+                    )
+                    .ok_or(AxmlOracleError::ElementChunkBody {
+                        offset: cursor,
+                        declared: chunk_size,
+                        remaining: scope_end.saturating_sub(cursor),
+                    })?,
+                );
+                let first_attr_off = body.saturating_add(attr_start);
+                let mut attr_count_capped: u16 = 0;
+                for a in 0..attr_count {
+                    let off =
+                        first_attr_off.saturating_add(usize::from(a).saturating_mul(attr_size));
+                    if off.saturating_add(20) as u64 <= chunk_end {
+                        attr_count_capped = attr_count_capped.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
 
                 // Stack-balance acceptance gates (closes 6a0eb50a-class
                 // divergences):
