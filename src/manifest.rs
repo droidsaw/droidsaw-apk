@@ -325,6 +325,11 @@ pub struct IntentFilter {
     /// Intent filter priority (`android:priority`). High values on exported
     /// components enable default-handler hijacking. Default 0.
     pub priority: i32,
+    /// `android:autoVerify="true"` on the `<intent-filter>`. Required for an
+    /// http/https App-Link domain to be verified so only the owning app
+    /// handles it. Default false; absence on a BROWSABLE http/https filter
+    /// leaves the link hijackable by any installed app via the chooser.
+    pub auto_verify: bool,
 }
 
 // Severity and Finding are re-exported from droidsaw-common.
@@ -743,8 +748,15 @@ impl Manifest {
                                 }
                             })
                             .unwrap_or(0);
+                        // App-Links domain verification: only an http/https
+                        // BROWSABLE filter carrying autoVerify="true" is
+                        // domain-verified. Boolean attribute, default false.
+                        let auto_verify = attr_value(filter, NS_ANDROID, "autoVerify")
+                            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
                         let mut ifilter = IntentFilter {
                             priority,
+                            auto_verify,
                             ..IntentFilter::default()
                         };
                         for fc in &filter.children {
@@ -1551,45 +1563,66 @@ impl Manifest {
                     .with_cwe(927));
             }
 
-            // Deep link without autoVerify: http/https scheme in intent-filter
-            if matches!(c.kind, ComponentKind::Activity) {
-                for filter in &c.intent_filters {
-                    let has_browsable = filter
-                        .categories
-                        .iter()
-                        .any(|cat| cat == "android.intent.category.BROWSABLE");
-                    let http_schemes: Vec<&str> = filter
-                        .data_schemes
-                        .iter()
-                        .filter(|s| *s == "http" || *s == "https")
-                        .map(|s| s.as_str())
-                        .collect();
-                    if has_browsable && !http_schemes.is_empty() {
-                        let hosts: Vec<&str> =
-                            filter.data_hosts.iter().map(|h| h.as_str()).collect();
-                        // B.6 include path patterns in the detail so the
-                        // finding is actionable instead of just inventory.
-                        let paths_summary = if filter.data_paths.is_empty() {
-                            String::new()
-                        } else {
-                            let paths: Vec<String> = filter
-                                .data_paths
-                                .iter()
-                                .map(|(k, v)| format!("{}={}", k, v))
-                                .collect();
-                            format!(" paths=[{}]", paths.join(", "))
-                        };
-                        findings.push(Finding::new("DEEP_LINK", droidsaw_common::Layer::Apk, Severity::Info, format!(
-                                "{} handles {}://{}{}",
+        }
+
+        // Deep-link detection runs for every exported activity, independent of
+        // the permission-guard loop above: an http/https App-Link without
+        // autoVerify is hijackable by any installed app at the OS chooser
+        // regardless of the victim activity's own permission, so the activity's
+        // permission guard is not a gate on this risk. Emits DEEP_LINK
+        // (inventory) for every such filter and DEEP_LINK_NO_AUTO_VERIFY
+        // (CWE-601) when autoVerify="true" is absent.
+        for c in &exported {
+            if !matches!(c.kind, ComponentKind::Activity) {
+                continue;
+            }
+            for filter in &c.intent_filters {
+                let has_browsable = filter
+                    .categories
+                    .iter()
+                    .any(|cat| cat == "android.intent.category.BROWSABLE");
+                let http_schemes: Vec<&str> = filter
+                    .data_schemes
+                    .iter()
+                    .filter(|s| *s == "http" || *s == "https")
+                    .map(|s| s.as_str())
+                    .collect();
+                if has_browsable && !http_schemes.is_empty() {
+                    let hosts: Vec<&str> =
+                        filter.data_hosts.iter().map(|h| h.as_str()).collect();
+                    // include path patterns in the detail so the finding is
+                    // actionable instead of just inventory.
+                    let paths_summary = if filter.data_paths.is_empty() {
+                        String::new()
+                    } else {
+                        let paths: Vec<String> = filter
+                            .data_paths
+                            .iter()
+                            .map(|(k, v)| format!("{}={}", k, v))
+                            .collect();
+                        format!(" paths=[{}]", paths.join(", "))
+                    };
+                    let hosts_display = if hosts.is_empty() {
+                        "*".to_string()
+                    } else {
+                        hosts.join(", ")
+                    };
+                    findings.push(Finding::new("DEEP_LINK", droidsaw_common::Layer::Apk, Severity::Info, format!(
+                            "{} handles {}://{}{}",
+                            c.name,
+                            http_schemes.join("|"),
+                            hosts_display,
+                            paths_summary,
+                        )));
+                    if !filter.auto_verify {
+                        findings.push(Finding::new("DEEP_LINK_NO_AUTO_VERIFY", droidsaw_common::Layer::Apk, Severity::Medium, format!(
+                                "{} registers {}://{} BROWSABLE deep link without autoVerify=\"true\" — App-Link domain is unverified and hijackable by any installed app via the chooser{}",
                                 c.name,
                                 http_schemes.join("|"),
-                                if hosts.is_empty() {
-                                    "*".into()
-                                } else {
-                                    hosts.join(", ")
-                                },
+                                hosts_display,
                                 paths_summary,
-                            )));
+                            ))
+                            .with_cwe(601));
                     }
                 }
             }
