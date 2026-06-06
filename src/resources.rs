@@ -31,6 +31,39 @@ const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200;
 const RES_TABLE_TYPE_TYPE: u16 = 0x0201;
 // const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202;
 
+// AOSP-defined chunk types (`ResourceTypes.h`). The framework knows how to
+// advance past each of these by its declared `chunk_size`; a chunk type
+// outside this set is truly unrecognized to AOSP itself.
+const RES_NULL_TYPE: u16 = 0x0000;
+const RES_XML_TYPE: u16 = 0x0003;
+const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202;
+const RES_TABLE_LIBRARY_TYPE: u16 = 0x0203;
+const RES_TABLE_OVERLAYABLE_TYPE: u16 = 0x0204;
+const RES_TABLE_OVERLAYABLE_POLICY_TYPE: u16 = 0x0205;
+const RES_TABLE_STAGED_ALIAS_TYPE: u16 = 0x0206;
+
+/// Returns `true` if `ct` is an AOSP-defined ARSC chunk type
+/// (`ResourceTypes.h`). The framework can advance past any of these by its
+/// declared `chunk_size`, so an undispatched-but-defined type is a known
+/// future/unhandled chunk (severity Info), whereas a type outside this set is
+/// truly unknown to AOSP (severity Medium).
+fn is_aosp_defined_chunk_type(ct: u16) -> bool {
+    matches!(
+        ct,
+        RES_NULL_TYPE
+            | RES_STRING_POOL_TYPE
+            | RES_TABLE_TYPE
+            | RES_XML_TYPE
+            | RES_TABLE_PACKAGE_TYPE
+            | RES_TABLE_TYPE_TYPE
+            | RES_TABLE_TYPE_SPEC_TYPE
+            | RES_TABLE_LIBRARY_TYPE
+            | RES_TABLE_OVERLAYABLE_TYPE
+            | RES_TABLE_OVERLAYABLE_POLICY_TYPE
+            | RES_TABLE_STAGED_ALIAS_TYPE
+    )
+}
+
 // Minimum legal header_size for each ARSC chunk type droidsaw parses.
 //
 // RES_TABLE (0x0002): chunk_type(2) + header_size(2) + total_size(4) +
@@ -297,6 +330,27 @@ pub const ARSC_RESOURCES_TYPE_ID_ZERO: &str = "ARSC_RESOURCES_TYPE_ID_ZERO";
 /// current dense-or-sparse dispatch.
 pub const ARSC_RESERVED_TYPE_FLAGS_SET: &str = "ARSC_RESERVED_TYPE_FLAGS_SET";
 
+/// String-id of the Finding emitted when an ARSC chunk walk encounters a
+/// chunk type droidsaw does not dispatch. The AOSP framework advances by the
+/// declared `chunk_size` and skips chunk types it does not recognise; that
+/// skip-by-size hides the chunk body from any tool that walks the table
+/// without rejecting it. Strict tools (apktool/androguard) reject the unknown
+/// type instead — the interpretation conflict this Finding surfaces (CWE-436).
+///
+/// Severity is calibrated by [`is_aosp_defined_chunk_type`]: a rare chunk type
+/// defined by AOSP `ResourceTypes.h` but not dispatched here (LIBRARY 0x0203,
+/// OVERLAYABLE 0x0204/0x0205, STAGED_ALIAS 0x0206) fires at [`Severity::Info`]
+/// because its mere occurrence is the anomaly. A chunk type outside the
+/// AOSP-defined set entirely fires at [`Severity::Medium`] — it is truly
+/// unrecognised, the classic ignored-region smuggling primitive.
+///
+/// TYPE_SPEC 0x0202 is the one defined-but-undispatched type present in
+/// essentially every package; it is handled identically by the framework and
+/// by strict tools, so it is skipped (no Finding) rather than surfaced — a
+/// presence-keyed Finding on it would fire on every APK with no power to
+/// distinguish a smuggle from the universal benign case.
+pub const ARSC_UNKNOWN_CHUNK_TYPE: &str = "ARSC_UNKNOWN_CHUNK_TYPE";
+
 /// Cap on `(Config, Value)` pairs accumulated under a single `res_id`.
 /// Real Android resources rarely exceed ~30 permutations across all
 /// shipped locales / densities / orientations; 64 is a 2× headroom over
@@ -313,6 +367,13 @@ pub const MAX_ARSC_CONFIGS_PER_RES_ID: usize = 64;
 /// and emits one [`ARSC_TOTAL_VALUES_OVERFLOW`] Finding for the parse.
 pub const MAX_ARSC_TOTAL_VALUES: usize = 262_144;
 
+/// Cap on per-parse [`ARSC_UNKNOWN_CHUNK_TYPE`] findings. A hostile ARSC can
+/// pack its input with back-to-back 8-byte chunk headers (`input_len / 8` of
+/// them); without this cap the findings vector would grow to ~`MAX_ENTRY_BYTES
+/// / 8` entries, each heap-allocating two Strings. On cap-hit the emitter stops
+/// pushing per-chunk findings and emits one summary Finding for the parse.
+pub const MAX_ARSC_UNKNOWN_CHUNK_FINDINGS: usize = 256;
+
 /// Per-parse mutable progress + cap state threaded through
 /// [`parse_package`] → [`parse_type_chunk`]. Centralises the cap-hit
 /// dedup (one Finding per affected res_id; one cumulative Finding per
@@ -324,6 +385,8 @@ struct ArscParseProgress<'a> {
     halt_parse: bool,
     cumulative_announced: bool,
     per_res_id_announced: BTreeSet<u32>,
+    unknown_chunk_count: usize,
+    unknown_chunk_cap_announced: bool,
 }
 
 impl<'a> ArscParseProgress<'a> {
@@ -337,6 +400,8 @@ impl<'a> ArscParseProgress<'a> {
             halt_parse: false,
             cumulative_announced: false,
             per_res_id_announced: BTreeSet::new(),
+            unknown_chunk_count: 0,
+            unknown_chunk_cap_announced: false,
         }
     }
 
@@ -372,6 +437,53 @@ impl<'a> ArscParseProgress<'a> {
                 ),
             )
             .with_extra(format!("res_id={res_id};cap={MAX_ARSC_CONFIGS_PER_RES_ID}")),
+        );
+    }
+
+    /// Emit an [`ARSC_UNKNOWN_CHUNK_TYPE`] Finding for an undispatched chunk.
+    /// `walk` is `"outer"` (top-level `ResTable` walk) or `"inner"`
+    /// (`parse_package` walk); `offset` is the chunk's offset within the walked
+    /// region; `body_len` is `chunk_size - 8`. Severity is Info for
+    /// AOSP-defined-but-undispatched types (e.g. TYPE_SPEC 0x0202), Medium for
+    /// types outside the AOSP-defined set.
+    fn announce_unknown_chunk(&mut self, walk: &str, ct: u16, offset: usize, body_len: usize) {
+        if self.unknown_chunk_count >= MAX_ARSC_UNKNOWN_CHUNK_FINDINGS {
+            if !self.unknown_chunk_cap_announced {
+                self.unknown_chunk_cap_announced = true;
+                self.findings.push(
+                    droidsaw_common::finding::Finding::new(
+                        ARSC_UNKNOWN_CHUNK_TYPE,
+                        droidsaw_common::finding::Layer::Apk,
+                        droidsaw_common::finding::Severity::Medium,
+                        format!(
+                            "ARSC unknown-chunk findings capped at {MAX_ARSC_UNKNOWN_CHUNK_FINDINGS} (chunk-amplification guard; further undispatched chunks suppressed)"
+                        ),
+                    )
+                    .with_cwe(436)
+                    .with_extra(format!("cap={MAX_ARSC_UNKNOWN_CHUNK_FINDINGS}")),
+                );
+            }
+            return;
+        }
+        self.unknown_chunk_count = self.unknown_chunk_count.saturating_add(1);
+        let severity = if is_aosp_defined_chunk_type(ct) {
+            droidsaw_common::finding::Severity::Info
+        } else {
+            droidsaw_common::finding::Severity::Medium
+        };
+        self.findings.push(
+            droidsaw_common::finding::Finding::new(
+                ARSC_UNKNOWN_CHUNK_TYPE,
+                droidsaw_common::finding::Layer::Apk,
+                severity,
+                format!(
+                    "ARSC {walk} walk: undispatched chunk type 0x{ct:04x} at offset {offset}, body_len={body_len} (framework skips by chunk_size)"
+                ),
+            )
+            .with_cwe(436)
+            .with_extra(format!(
+                "chunk_type=0x{ct:04x};offset={offset};body_len={body_len};walk={walk}"
+            )),
         );
     }
 
@@ -606,7 +718,15 @@ impl ResourceTable {
                     }
                 }
                 _ if cfg.lenient_unknown_chunks => {
-                    // Caller opted into lenient mode — skip unknown chunks silently.
+                    // Lenient mode: the AOSP framework would skip this chunk by
+                    // its declared `chunk_size`, hiding the body. Emit a Finding
+                    // rather than skipping silently, then advance past it.
+                    progress.announce_unknown_chunk(
+                        "outer",
+                        ct,
+                        pos,
+                        chunk_size.saturating_sub(8),
+                    );
                 }
                 _ => {
                     anyhow::bail!(
@@ -987,6 +1107,24 @@ fn parse_package(
                 // loop.
                 break;
             }
+        } else if ct != RES_STRING_POOL_TYPE && ct != RES_TABLE_TYPE_SPEC_TYPE {
+            // This inner walk dispatches only RES_TABLE_TYPE_TYPE. Two chunk
+            // types are expected here and skipped without a Finding:
+            //   - RES_STRING_POOL_TYPE: the type_strings/key_strings pools were
+            //     already read above via the package-header offsets and
+            //     re-appear in the child region.
+            //   - RES_TABLE_TYPE_SPEC_TYPE: present in essentially every package
+            //     and handled identically by the framework and by strict tools
+            //     (apktool/androguard), so an undispatched TYPE_SPEC is not an
+            //     interpretation conflict. A Finding keyed on its presence keys
+            //     on chunk-type membership, not on a body anomaly, so it cannot
+            //     distinguish a smuggle from the universal benign case — it
+            //     would fire on every APK with no discriminating power.
+            // Any other type is skipped by chunk_size like the framework does;
+            // emit a Finding so the hidden body is not silent. AOSP-defined but
+            // rare types (LIBRARY/OVERLAYABLE/STAGED_ALIAS) still surface at Info
+            // because their occurrence is itself the anomaly.
+            progress.announce_unknown_chunk("inner", ct, pos, chunk_size.saturating_sub(8));
         }
 
         pos = chunk_end;
@@ -2328,5 +2466,262 @@ mod arsc_reserved_type_flags_set_err_tests {
         } else {
             panic!("variant must round-trip");
         }
+    }
+}
+
+#[cfg(test)]
+mod unknown_chunk_type_tests {
+    //! `ARSC_UNKNOWN_CHUNK_TYPE`: the AOSP framework advances past a chunk it
+    //! does not recognise by its declared `chunk_size`, hiding the body from a
+    //! tool that walks the table without rejecting the chunk. Both the outer
+    //! `ResTable` walk and the inner `parse_package` walk now record that
+    //! skipped region as a Finding (Medium for truly-unknown types, Info for
+    //! AOSP-defined-but-undispatched types).
+
+    use super::*;
+    use crate::config::ParseConfig;
+    use droidsaw_common::finding::Severity;
+
+    /// One arbitrary chunk: `chunk_type(2) + header_size(2) + chunk_size(4)`
+    /// then `body_len` zero bytes. `chunk_size` is `8 + body_len`.
+    fn build_chunk(chunk_type: u16, body_len: usize) -> Vec<u8> {
+        let chunk_size = 8usize.saturating_add(body_len);
+        let mut out = Vec::with_capacity(chunk_size);
+        out.extend_from_slice(&chunk_type.to_le_bytes()); // chunk_type
+        out.extend_from_slice(&8u16.to_le_bytes()); // header_size
+        #[allow(clippy::cast_possible_truncation, reason = "PROOF: test fixture body_len set per test < 64K.")]
+        let chunk_size_u32 = chunk_size as u32;
+        out.extend_from_slice(&chunk_size_u32.to_le_bytes()); // chunk_size
+        out.resize(chunk_size, 0); // body
+        out
+    }
+
+    /// Wrap `inner_chunks` in a minimal 12-byte `RES_TABLE` header with
+    /// `package_count = 0`. The outer chunk-walk starts at offset 12.
+    fn build_res_table(inner_chunks: &[u8]) -> Vec<u8> {
+        let total = 12usize.saturating_add(inner_chunks.len());
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&RES_TABLE_TYPE.to_le_bytes()); // 0x0002
+        out.extend_from_slice(&12u16.to_le_bytes()); // header_size
+        #[allow(clippy::cast_possible_truncation, reason = "PROOF: test fixture total set per test < 64K.")]
+        let total_u32 = total as u32;
+        out.extend_from_slice(&total_u32.to_le_bytes()); // total_size
+        out.extend_from_slice(&0u32.to_le_bytes()); // package_count = 0
+        out.extend_from_slice(inner_chunks);
+        out
+    }
+
+    fn unknown_chunk_findings(rt: &ResourceTable) -> Vec<&droidsaw_common::finding::Finding> {
+        rt.findings
+            .iter()
+            .filter(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE)
+            .collect()
+    }
+
+    /// Positive: a truly-unknown outer chunk type (0x0400) wrapping a hidden
+    /// body fires `ARSC_UNKNOWN_CHUNK_TYPE` at Medium, carrying the offset and
+    /// body length the framework would skip.
+    #[test]
+    fn outer_unknown_chunk_fires_medium() {
+        let raw = build_res_table(&build_chunk(0x0400, 16));
+        let rt = ResourceTable::parse_with_config(&raw, &ParseConfig::lenient())
+            .expect("lenient parse stays Ok");
+        let hits = unknown_chunk_findings(&rt);
+        assert_eq!(hits.len(), 1, "exactly one unknown-chunk finding: {:?}",
+            rt.findings.iter().map(|f| &f.id).collect::<Vec<_>>());
+        let f = hits[0];
+        assert_eq!(f.severity, Severity::Medium, "0x0400 is outside the AOSP-defined set → Medium");
+        assert_eq!(f.cwe, Some(436));
+        let extra = f.extra.as_deref().expect("extra carries the structured detail");
+        assert!(extra.contains("chunk_type=0x0400"), "extra: {extra}");
+        assert!(extra.contains("offset=12"), "body sits at outer offset 12; extra: {extra}");
+        assert!(extra.contains("body_len=16"), "body_len = chunk_size - 8 = 16; extra: {extra}");
+        assert!(extra.contains("walk=outer"), "extra: {extra}");
+    }
+
+    /// Info case: an AOSP-defined-but-undispatched outer chunk type
+    /// (0x0203 LIBRARY) fires at Info, not Medium — the framework knows it.
+    #[test]
+    fn outer_library_chunk_fires_info() {
+        let raw = build_res_table(&build_chunk(RES_TABLE_LIBRARY_TYPE, 8));
+        let rt = ResourceTable::parse_with_config(&raw, &ParseConfig::lenient())
+            .expect("lenient parse stays Ok");
+        let hits = unknown_chunk_findings(&rt);
+        assert_eq!(hits.len(), 1, "exactly one unknown-chunk finding");
+        assert_eq!(hits[0].severity, Severity::Info,
+            "0x0203 LIBRARY is AOSP-defined-but-undispatched → Info");
+    }
+
+    /// Negative / no-FP: a ResTable carrying only dispatched chunk types
+    /// (STRING_POOL + PACKAGE) records NO Medium unknown-chunk finding — the
+    /// guard does not flood clean tables.
+    #[test]
+    fn clean_table_no_medium_unknown_chunk() {
+        // A package chunk is well-formed enough to dispatch; pair it with a
+        // string pool. Neither is undispatched at the outer walk.
+        let mut inner = build_chunk(RES_STRING_POOL_TYPE, 8);
+        inner.extend_from_slice(&build_package_chunk(&[]));
+        let raw = build_res_table(&inner);
+        let rt = ResourceTable::parse_with_config(&raw, &ParseConfig::lenient())
+            .expect("lenient parse stays Ok");
+        assert!(
+            !rt.findings.iter().any(|f|
+                f.id == ARSC_UNKNOWN_CHUNK_TYPE && f.severity == Severity::Medium),
+            "clean table must not flood Medium unknown-chunk findings: {:?}",
+            rt.findings.iter().map(|f| (&f.id, f.severity)).collect::<Vec<_>>(),
+        );
+    }
+
+    /// Build a `RES_TABLE_PACKAGE` chunk with a 288-byte header,
+    /// `type_strings_offset = 0` and `key_strings_offset = 0` (no string
+    /// pools), and the supplied child-chunk bytes appended after the header.
+    /// The inner walk starts at offset 288 = `header_size`.
+    fn build_package_chunk(child_chunks: &[u8]) -> Vec<u8> {
+        const HEADER_SIZE: usize = 288;
+        let chunk_size = HEADER_SIZE.saturating_add(child_chunks.len());
+        let mut out = vec![0u8; HEADER_SIZE];
+        out[0..2].copy_from_slice(&RES_TABLE_PACKAGE_TYPE.to_le_bytes()); // chunk_type
+        out[2..4].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes()); // header_size
+        #[allow(clippy::cast_possible_truncation, reason = "PROOF: test fixture chunk_size set per test < 64K.")]
+        let chunk_size_u32 = chunk_size as u32;
+        out[4..8].copy_from_slice(&chunk_size_u32.to_le_bytes()); // chunk_size
+        out[8..12].copy_from_slice(&0x7fu32.to_le_bytes()); // package_id
+        // type_strings_offset @ 268 and key_strings_offset @ 276 stay 0.
+        out.extend_from_slice(child_chunks);
+        out
+    }
+
+    /// Inner walk: a TYPE_SPEC (0x0202) child is skipped WITHOUT a Finding
+    /// (universal + handled identically by framework and strict tools, so its
+    /// presence carries no discriminating power), while a truly-unknown 0x0400
+    /// child fires Medium. A legitimate exact-fit TYPE_SPEC and a smuggling one
+    /// are byte-identical to a presence-keyed finding, so TYPE_SPEC is noise:
+    /// PoC‖GTFO-adjudicated, skip it.
+    #[test]
+    fn inner_walk_typespec_skipped_unknown_medium() {
+        let mut children = build_chunk(RES_TABLE_TYPE_SPEC_TYPE, 8); // 16 bytes
+        children.extend_from_slice(&build_chunk(0x0400, 24));
+        let pkg = build_package_chunk(&children);
+
+        let mut findings = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut progress = ArscParseProgress::new(&mut findings, 0);
+        parse_package(&pkg, &[], &mut entries, &mut progress).expect("package parses");
+
+        let hits: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE)
+            .collect();
+        assert_eq!(hits.len(), 1, "TYPE_SPEC skipped, only the unknown fires: {:?}",
+            findings.iter().map(|f| (&f.id, f.severity)).collect::<Vec<_>>());
+        assert!(
+            !hits.iter().any(|f|
+                f.extra.as_deref().is_some_and(|e| e.contains("chunk_type=0x0202"))),
+            "TYPE_SPEC 0x0202 must NOT produce a finding (universal, no discriminating power)",
+        );
+
+        let unk = hits[0];
+        assert!(unk.extra.as_deref().is_some_and(|e| e.contains("chunk_type=0x0400")),
+            "the surviving finding is the unknown 0x0400: {:?}", unk.extra);
+        assert_eq!(unk.severity, Severity::Medium, "0x0400 outside AOSP set → Medium");
+        assert_eq!(unk.cwe, Some(436));
+        assert!(unk.extra.as_deref().is_some_and(|e| e.contains("body_len=24")),
+            "unknown body_len = 24: {:?}", unk.extra);
+        assert!(unk.extra.as_deref().is_some_and(|e| e.contains("offset=304")),
+            "second child at offset 288+16=304 (after the 16-byte TYPE_SPEC): {:?}", unk.extra);
+    }
+
+    /// Inner walk: a rare AOSP-defined-but-undispatched type (STAGED_ALIAS
+    /// 0x0206 — the commercial-protector-abused class) still fires at Info. Its
+    /// occurrence is itself the anomaly, so unlike TYPE_SPEC it is not skipped:
+    /// the Info finding is the only thing that surfaces the hidden body.
+    #[test]
+    fn inner_walk_rare_defined_type_fires_info() {
+        let children = build_chunk(RES_TABLE_STAGED_ALIAS_TYPE, 24);
+        let pkg = build_package_chunk(&children);
+
+        let mut findings = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut progress = ArscParseProgress::new(&mut findings, 0);
+        parse_package(&pkg, &[], &mut entries, &mut progress).expect("package parses");
+
+        let hits: Vec<_> = findings
+            .iter()
+            .filter(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE)
+            .collect();
+        assert_eq!(hits.len(), 1, "STAGED_ALIAS fires exactly one finding: {:?}",
+            findings.iter().map(|f| (&f.id, f.severity)).collect::<Vec<_>>());
+        assert_eq!(hits[0].severity, Severity::Info,
+            "0x0206 STAGED_ALIAS is AOSP-defined-but-rare → Info");
+        assert!(hits[0].extra.as_deref().is_some_and(|e| e.contains("chunk_type=0x0206")));
+        assert!(hits[0].extra.as_deref().is_some_and(|e| e.contains("body_len=24")),
+            "Info finding points at the 24-byte hidden body: {:?}", hits[0].extra);
+    }
+
+    /// Inner walk no-FP: a package whose only child is a dispatched
+    /// `RES_TABLE_TYPE` chunk records no unknown-chunk finding.
+    #[test]
+    fn inner_walk_type_chunk_no_finding() {
+        // Minimal RES_TABLE_TYPE chunk (just a header; entry_count = 0).
+        let mut type_chunk = Vec::new();
+        type_chunk.extend_from_slice(&RES_TABLE_TYPE_TYPE.to_le_bytes()); // 0x0201
+        type_chunk.extend_from_slice(&48u16.to_le_bytes()); // header_size (20 + 28 config)
+        type_chunk.extend_from_slice(&48u32.to_le_bytes()); // chunk_size
+        type_chunk.push(1); // type_id
+        type_chunk.push(0); // flags
+        type_chunk.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        type_chunk.extend_from_slice(&0u32.to_le_bytes()); // entry_count = 0
+        type_chunk.extend_from_slice(&48u32.to_le_bytes()); // entries_start
+        type_chunk.resize(48, 0); // zeroed config region
+        let pkg = build_package_chunk(&type_chunk);
+
+        let mut findings = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut progress = ArscParseProgress::new(&mut findings, 0);
+        parse_package(&pkg, &[], &mut entries, &mut progress).expect("package parses");
+
+        assert!(
+            !findings.iter().any(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE),
+            "dispatched RES_TABLE_TYPE must not emit an unknown-chunk finding: {:?}",
+            findings.iter().map(|f| &f.id).collect::<Vec<_>>(),
+        );
+    }
+
+    /// Amplification guard: a package packed with far more undispatched child
+    /// chunks than the cap must not grow the findings vector unbounded. The
+    /// inner walk is reachable through the default strict `audit` path, so a
+    /// hostile ARSC could otherwise force ~`input_len / 8` findings. The
+    /// emitter caps per-chunk findings and appends one summary Finding.
+    #[test]
+    fn unknown_chunk_findings_are_capped() {
+        let over = MAX_ARSC_UNKNOWN_CHUNK_FINDINGS.saturating_add(50);
+        let mut children = Vec::new();
+        for _ in 0..over {
+            // 0x0400 is outside the AOSP-defined set → would each be a Medium
+            // finding without the cap.
+            children.extend_from_slice(&build_chunk(0x0400, 0));
+        }
+        let pkg = build_package_chunk(&children);
+
+        let mut findings = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut progress = ArscParseProgress::new(&mut findings, 0);
+        parse_package(&pkg, &[], &mut entries, &mut progress).expect("package parses");
+
+        let hits = findings
+            .iter()
+            .filter(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE)
+            .count();
+        // cap per-chunk findings + exactly one summary Finding.
+        assert_eq!(
+            hits,
+            MAX_ARSC_UNKNOWN_CHUNK_FINDINGS.saturating_add(1),
+            "unknown-chunk findings must be capped, not {over}",
+        );
+        assert!(
+            findings.iter().any(|f| f.id == ARSC_UNKNOWN_CHUNK_TYPE
+                && f.extra.as_deref().is_some_and(|e| e.contains("cap="))),
+            "a summary cap Finding must be present",
+        );
     }
 }

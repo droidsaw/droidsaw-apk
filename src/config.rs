@@ -185,9 +185,10 @@ impl ParseConfig {
         }
     }
 
-    /// Lenient parser: unknown chunks are skipped silently. Intended for
-    /// batch / corpus processing where partial parses are preferable to
-    /// no parse at all.
+    /// Lenient parser: unknown chunks are skipped by their declared size
+    /// (and recorded as an `ARSC_UNKNOWN_CHUNK_TYPE` Finding) rather than
+    /// surfacing as `Err`. Intended for batch / corpus processing where
+    /// partial parses are preferable to no parse at all.
     ///
     /// Note: `lenient()` does NOT toggle any `permissive_recovery.*` opt-in.
     /// `lenient` covers vendor-extension chunk-type quirks; `permissive_recovery`
