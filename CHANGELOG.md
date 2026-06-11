@@ -5,22 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-06-11
 
 ### Added
 
-- Bundled YARA crypto rules now cover DES / Triple-DES (`des_weak_cipher`, High)
-  and Blowfish (`blowfish_weak_cipher`, Medium). The `DES/ECB`, `DES/CBC`,
-  `DESede`, and `Cipher.getInstance("DES…")` JCA idioms surface as `YARA_CRYPTO`,
-  and re-tag to `LIBRARY_CRYPTO` (Info) when the match lands in a DEX that also
-  carries a known third-party-library namespace marker.
+- New detectors: `DEEP_LINK_NO_AUTO_VERIFY` (http/https deep links without
+  `autoVerify`, CWE-601); unknown ARSC chunk types skipped by the framework
+  and `APK_DEX_COMPACT_FORMAT` CDEX-magic in `classes*.dex` (both CWE-436);
+  LFH-vs-central-directory ZIP interpretation conflicts; duplicate
+  signing-block IDs + ambiguous cert attribution; `V1_MF_STANZA_MISSING_FROM_SF`
+  (MANIFEST.MF stanzas unbound in the `.SF`); standalone
+  `DEX_HIGH_ENTROPY_STRING_POOL`; manifest application/component classes
+  matched against vendor fingerprints.
+- Bundled YARA crypto rules cover DES / Triple-DES (`des_weak_cipher`, High)
+  and Blowfish (`blowfish_weak_cipher`, Medium); JCA `DES…` idioms surface as
+  `YARA_CRYPTO`, re-tagged `LIBRARY_CRYPTO` (Info) under a third-party-library
+  namespace marker.
+- AXML structural findings (non-canonical header size, attribute stride) now
+  reach audit output via `from_binary_xml_with_config`.
+
+### Changed
+
+- Crypto findings re-keyed on per-class attribution: library/framework-loaded,
+  JCA-registration/denylist, and native-lib YARA matches downgrade to Info;
+  the per-buffer marker scan is dropped. Bare flat-repackaged classes classify
+  as obfuscated.
+- `EXPORTED_NO_PERMISSION` tiered by component kind + intent-filter
+  reachability; `WEAK_PERMISSION_GUARD` scoped to exported components; DUMP +
+  three signature platform perms classified unreachable.
 
 ### Fixed
 
-- Correct Master Key II CVE attribution in `manifest_mf_audit`. CVE-2014-1709
-  was a RESERVED placeholder with no NVD record; the attack is now attributed
-  to Forristal / Bluebox 2013 + AOSP bug 9695860 in both doc-comments and the
-  runtime `Finding.detail` string.
+- Charge decompressed/partial bytes on read errors (zip-bomb-via-malformed-
+  entries budget bypass) in `parse_multiple_inner` and the v1 MANIFEST.MF
+  audit; abort the signing-block pair walk on a sub-4-byte pair; guard the v4
+  sidecar block-size shift against overflow.
+- Oracle fixes: entry-gate `type_id_count`; AXML oracle clears strings on an
+  undersized pool chunk; ARSC oracle reserved-flag skip + `key_idx` range
+  guard. Truncated signing entries lock as dropped, not "unknown".
+- Correct Master Key II CVE attribution in `manifest_mf_audit` (Forristal /
+  Bluebox 2013 + AOSP bug 9695860, not the reserved CVE-2014-1709 placeholder).
+- Exclude the trailing separator from the extracted SDK version.
 
 ## [1.0.0] - 2026-05-25
 

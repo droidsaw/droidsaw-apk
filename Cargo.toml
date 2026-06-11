@@ -1,6 +1,7 @@
 [package]
 name = "droidsaw-apk"
-version = "1.0.0"
+version = "2.0.0"
+exclude = ["/tests", "/orchestration", "/fuzz"]
 edition = "2024"
 rust-version.workspace = true
 license = "BSD-3-Clause"
@@ -40,7 +41,7 @@ aho-corasick = "1.1"
 anyhow = { workspace = true }
 der = { version = "0.8.0", features = ["oid"] }
 droidsaw-common = { workspace = true }
-droidsaw-dex = { version = "1", path = "../droidsaw-dex" }
+droidsaw-dex = { version = "2", path = "../droidsaw-dex" }
 # DSA verifier (algo_id=0x0301 DSA-SHA2-256). RustCrypto crate, FIPS 186-4
 # semantics, already transitively in the workspace Cargo.lock via the
 # RustCrypto dep tree. We use only the verifier path (TryFrom<SPKI ref> +
